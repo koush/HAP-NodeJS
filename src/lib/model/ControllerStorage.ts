@@ -132,7 +132,13 @@ export class ControllerStorage {
     }
   }
 
+  // Characteristic updates during restore must not persist partially restored state.
+  private restoring = false;
+
   private handleStateChange(controller: SerializableController) {
+    if (this.restoring) {
+      return;
+    }
     const id = controller.controllerId();
     const serialized = controller.serialize();
 
@@ -174,11 +180,15 @@ export class ControllerStorage {
       this.accessoryUUID, controller.controllerId(), !!controllerData);
 
     if (controllerData) {
+      const wasRestoring = this.restoring;
+      this.restoring = true;
       try {
         controller.deserialize(controllerData.data);
       } catch (error) {
         console.warn(`Could not initialize controller of type '${controller.controllerId()}' from data stored on disk. Resetting to default: ${error.stack}`);
         controller.handleFactoryReset();
+      } finally {
+        this.restoring = wasRestoring;
       }
       controllerData.purgeOnNextLoad = undefined;
     }
@@ -202,10 +212,15 @@ export class ControllerStorage {
     }
 
     const restoredControllers: ControllerIdentifier[] = [];
-    this.trackedControllers.forEach(controller => {
-      this.restoreController(controller);
-      restoredControllers.push(controller.controllerId());
-    });
+    this.restoring = true;
+    try {
+      this.trackedControllers.forEach(controller => {
+        this.restoreController(controller);
+        restoredControllers.push(controller.controllerId());
+      });
+    } finally {
+      this.restoring = false;
+    }
     this.trackedControllers.splice(0, this.trackedControllers.length); // clear tracking list
 
     let purgedData = false;

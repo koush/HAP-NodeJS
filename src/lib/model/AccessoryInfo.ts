@@ -12,9 +12,13 @@ import { readFileSync } from "node:fs";
 const debug = createDebug("HAP-NodeJS:AccessoryInfo");
 
 function getVersion(): string {
-  const packageJson = JSON.parse(readFileSync(require.resolve("../../../package.json"), "utf-8"));
-  const { version } = packageJson;
-  return version;
+  try {
+    const packageJson = JSON.parse(readFileSync(require.resolve("../../../package.json"), "utf-8"));
+    const { version } = packageJson;
+    return version;
+  } catch (e) {
+    return "0.0.0";
+  }
 }
 
 /**
