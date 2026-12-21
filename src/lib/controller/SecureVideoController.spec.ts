@@ -198,10 +198,13 @@ describe("SecureVideoController", () => {
 
     await certificates.getCharacteristic(Characteristic.CameraClientCertificate).handleSetRequest(
       Buffer.concat([tlv(1, Buffer.from([1, 2, 3])), tlv(2, Buffer.from([4, 5]))]).toString("base64"));
+    expect(certificates.getCharacteristic(Characteristic.CameraClientCertificateStatus).value).toBe("AQEB");
     await controller.keyManagementService!.getCharacteristic(Characteristic.CameraKey).handleSetRequest(
       Buffer.concat([tlv(1, Buffer.alloc(16, 7)), tlv(2, [3])]).toString("base64"));
+    expect(certificates.getCharacteristic(Characteristic.CameraClientCertificateStatus).value).toBe("AQEB");
     await controller.bufferManagementService!.getCharacteristic(Characteristic.CameraRecordingPublishingPoint).handleSetRequest(
       Buffer.concat([tlv(1, Buffer.from("https://ingest.example.com/x/")), tlv(2, tlv(1, Buffer.from([9])))]).toString("base64"));
+    expect(certificates.getCharacteristic(Characteristic.CameraClientCertificateStatus).value).toBe("AQEA");
 
     const state = JSON.parse(JSON.stringify(controller.serialize()));
     controller.handleFactoryReset();
@@ -241,10 +244,13 @@ describe("SecureVideoController", () => {
     const dataStream = controller.recordingManagement!.dataStreamManagement.getService();
     expect(accessory.getService(Service.CameraRecordingManagement)).toBe(recording);
     expect(recording.testCharacteristic(Characteristic.RecordingAudioActive)).toBe(true);
+    expect(recording.testCharacteristic(Characteristic.SupportedCameraRecordingConfiguration)).toBe(false);
+    expect(recording.testCharacteristic(Characteristic.SupportedVideoRecordingConfiguration)).toBe(false);
+    expect(recording.testCharacteristic(Characteristic.SupportedAudioRecordingConfiguration)).toBe(false);
+    expect(recording.testCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)).toBe(false);
     expect(recording.linkedServices).toContain(controller.motionService);
     expect(controller.multiTierStreamManagementService!.linkedServices).toContain(dataStream);
     expect(controller.webrtcStreamManagementService!.linkedServices).toContain(dataStream);
-    expect(recording.getCharacteristic(Characteristic.SupportedCameraRecordingConfiguration).value).toBeDefined();
   });
 
   test("serves the image resource request through the snapshot handler", async () => {

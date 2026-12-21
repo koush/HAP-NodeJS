@@ -404,6 +404,7 @@ export class RecordingManagement {
    * 32 bit mask of enabled {@link EventTriggerOption}s.
    */
   private readonly eventTriggerOptions: number;
+  private readonly slim: boolean;
 
   readonly recordingManagementService: CameraRecordingManagement;
   readonly operatingModeService: CameraOperatingMode;
@@ -443,9 +444,11 @@ export class RecordingManagement {
     delegate: CameraRecordingDelegate,
     eventTriggerOptions: Set<EventTriggerOption>,
     services?: RecordingManagementServices,
+    slim = false,
   ) {
     this.options = options;
     this.delegate = delegate;
+    this.slim = slim;
 
     const recordingServices = services || this.constructService();
     this.recordingManagementService = recordingServices.recordingManagement;
@@ -462,6 +465,8 @@ export class RecordingManagement {
     this.supportedAudioRecordingConfiguration = this._supportedAudioStreamConfiguration(options.audio);
 
     this.setupServiceHandlers();
+    if (this.slim)
+      this.delegate.updateRecordingConfiguration(this.defaultRecordingConfiguration());
 
     hksvDebug("RecordingManagement created (eventTriggers=0x%s)", this.eventTriggerOptions.toString(16));
   }
@@ -487,15 +492,27 @@ export class RecordingManagement {
   }
 
   private setupServiceHandlers() {
-    // update the current configuration values to the current state.
-    this.recordingManagementService.setCharacteristic(Characteristic.SupportedCameraRecordingConfiguration, this.supportedCameraRecordingConfiguration);
-    this.recordingManagementService.setCharacteristic(Characteristic.SupportedVideoRecordingConfiguration, this.supportedVideoRecordingConfiguration);
-    this.recordingManagementService.setCharacteristic(Characteristic.SupportedAudioRecordingConfiguration, this.supportedAudioRecordingConfiguration);
+    if (this.slim) {
+      for (const characteristic of [
+        Characteristic.SelectedCameraRecordingConfiguration,
+        Characteristic.SupportedAudioRecordingConfiguration,
+        Characteristic.SupportedCameraRecordingConfiguration,
+        Characteristic.SupportedVideoRecordingConfiguration,
+      ]) {
+        if (this.recordingManagementService.testCharacteristic(characteristic))
+          this.recordingManagementService.removeCharacteristic(this.recordingManagementService.getCharacteristic(characteristic));
+      }
+    }
+    else {
+      this.recordingManagementService.setCharacteristic(Characteristic.SupportedCameraRecordingConfiguration, this.supportedCameraRecordingConfiguration);
+      this.recordingManagementService.setCharacteristic(Characteristic.SupportedVideoRecordingConfiguration, this.supportedVideoRecordingConfiguration);
+      this.recordingManagementService.setCharacteristic(Characteristic.SupportedAudioRecordingConfiguration, this.supportedAudioRecordingConfiguration);
 
-    this.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)
-      .onGet(this.handleSelectedCameraRecordingConfigurationRead.bind(this))
-      .onSet(this.handleSelectedCameraRecordingConfigurationWrite.bind(this))
-      .setProps({ adminOnlyAccess: [Access.WRITE] });
+      this.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)
+        .onGet(this.handleSelectedCameraRecordingConfigurationRead.bind(this))
+        .onSet(this.handleSelectedCameraRecordingConfigurationWrite.bind(this))
+        .setProps({ adminOnlyAccess: [Access.WRITE] });
+    }
 
     this.recordingManagementService.getCharacteristic(Characteristic.Active)
       .onSet(value => {
@@ -587,7 +604,7 @@ export class RecordingManagement {
       return;
     }
 
-    if (!this.selectedConfiguration) {
+    if (!this.slim && !this.selectedConfiguration) {
       hksvDebug("[HDS %s] rejecting DATA_SEND OPEN: no selectedConfiguration (homebridge#3928)", connection.remoteAddress);
       connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
         status: HDSProtocolSpecificErrorReason.INVALID_CONFIGURATION,
@@ -707,6 +724,45 @@ export class RecordingManagement {
         samplerate,
         bitrateMode: audioBitrateMode,
         bitrate: audioBitrate,
+      },
+    };
+  }
+
+  private defaultRecordingConfiguration(): CameraRecordingConfiguration {
+    const containers = Array.isArray(this.options.mediaContainerConfiguration)
+      ? this.options.mediaContainerConfiguration
+      : [this.options.mediaContainerConfiguration];
+    const media = containers[0] ?? { type: MediaContainerType.FRAGMENTED_MP4, fragmentLength: 4000 };
+    const resolutions = this.options.video.resolutions ?? [];
+    const resolution = resolutions[resolutions.length - 1] ?? [1920, 1080, 30];
+    const audio = Array.isArray(this.options.audio.codecs) ? this.options.audio.codecs[0] : this.options.audio.codecs;
+    const samplerate = Array.isArray(audio?.samplerate) ? audio.samplerate[0] : audio?.samplerate;
+    const eventTriggerTypes: EventTriggerOption[] = [];
+    for (let bit = 0; bit < 32; bit++) {
+      const value = 1 << bit;
+      if (this.eventTriggerOptions & value)
+        eventTriggerTypes.push(value);
+    }
+    return {
+      prebufferLength: this.options.prebufferLength,
+      eventTriggerTypes,
+      mediaContainerConfiguration: media,
+      videoCodec: {
+        type: this.options.video.type,
+        parameters: {
+          profile: this.options.video.parameters?.profiles?.[0] ?? H264Profile.MAIN,
+          level: this.options.video.parameters?.levels?.[0] ?? H264Level.LEVEL4_0,
+          bitRate: 2000000,
+          iFrameInterval: Math.max(1, Math.round(media.fragmentLength / 1000)),
+        },
+        resolution,
+      },
+      audioCodec: {
+        type: audio?.type ?? AudioRecordingCodecType.AAC_LC,
+        audioChannels: audio?.audioChannels ?? 1,
+        bitrateMode: audio?.bitrateMode ?? AudioBitrate.VARIABLE,
+        samplerate: samplerate ?? AudioRecordingSamplerate.KHZ_32,
+        bitrate: 64000,
       },
     };
   }
@@ -834,7 +890,7 @@ export class RecordingManagement {
         algorithm: "sha256",
         hash: this.computeConfigurationHash("sha256"),
       },
-      selectedConfiguration: this.selectedConfiguration?.base64,
+      selectedConfiguration: this.slim ? undefined : this.selectedConfiguration?.base64,
 
       recordingActive: this.recordingActive,
       recordingAudioActive: !!this.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).value,
@@ -861,7 +917,7 @@ export class RecordingManagement {
       currentConfigurationHash === serialized.configurationHash?.hash,
       serialized.recordingActive);
 
-    if (serialized.selectedConfiguration) {
+    if (!this.slim && serialized.selectedConfiguration) {
       if (currentConfigurationHash === serialized.configurationHash.hash) {
         this.selectedConfiguration = {
           base64: serialized.selectedConfiguration,
@@ -886,10 +942,14 @@ export class RecordingManagement {
     }
 
     try {
-      if (this.selectedConfiguration) {
+      if (this.slim) {
+        this.delegate.updateRecordingConfiguration(this.defaultRecordingConfiguration());
+      }
+      else if (this.selectedConfiguration) {
         hksvDebug("deserialize: replaying updateRecordingConfiguration to delegate");
         this.delegate.updateRecordingConfiguration(this.selectedConfiguration.parsed);
-      } else {
+      }
+      else {
         hksvDebug("deserialize: no selectedConfiguration to restore");
       }
       if (serialized.recordingActive) {
