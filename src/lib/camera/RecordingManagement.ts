@@ -992,7 +992,7 @@ export class RecordingManagement {
     try {
       // notifying the delegate about the updated state
       this.delegate.updateRecordingActive(false);
-      this.delegate.updateRecordingConfiguration(undefined);
+      this.delegate.updateRecordingConfiguration(this.slim ? this.defaultRecordingConfiguration() : undefined);
     } catch (error) {
       console.error("CameraRecordingDelegate failed to update state after handleFactoryReset: " + error.stack);
     }

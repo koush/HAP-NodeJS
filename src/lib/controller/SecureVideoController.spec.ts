@@ -239,6 +239,20 @@ describe("SecureVideoController", () => {
     expect(controller.clientCertificateManagementService!.getCharacteristic(Characteristic.CameraClientCertificateStatus).value).toBe("AQEB");
   });
 
+  test("factory reset preserves a default recording configuration in slim mode", () => {
+    const spy = jest.spyOn(recordingDelegate, "updateRecordingConfiguration");
+    spy.mockClear();
+    controller.handleFactoryReset();
+    expect(spy).toHaveBeenCalledWith(expect.objectContaining({
+      prebufferLength: 4000,
+      eventTriggerTypes: expect.any(Array),
+      mediaContainerConfiguration: expect.objectContaining({ fragmentLength: 4000 }),
+      videoCodec: expect.objectContaining({ type: expect.anything() }),
+      audioCodec: expect.objectContaining({ type: expect.anything() }),
+    }));
+    spy.mockRestore();
+  });
+
   test("owns the recording management and links it to the stream services", () => {
     const recording = controller.recordingManagementService!;
     const dataStream = controller.recordingManagement!.dataStreamManagement.getService();
