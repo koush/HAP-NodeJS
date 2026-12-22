@@ -312,6 +312,8 @@ export interface SecureVideoControllerOptions {
     delegate: CMAFRecordingDelegate;
     /** common name placed into the client certificate signing request */
     certificateCommonName?: string;
+    /** HKSV/3.0 User-Agent sent with every publishing point request */
+    userAgent?: string;
   };
   /** reuse an existing motion sensor instead of creating one */
   motionService?: Service;
@@ -377,6 +379,7 @@ export interface SecureVideoControllerState {
   keys: { keyNumber: string, key: string }[];
   currentKeyNumber?: string;
   eventSequenceNumber: string;
+  cmafSessionNumber?: string;
 }
 
 /**
@@ -447,6 +450,7 @@ export class SecureVideoController extends EventEmitter
 
   private events: CameraBufferEvent[] = [];
   private eventSequenceNumber = 0n;
+  private cmafSessionNumber = 0n;
 
   private zones?: CameraZonesValue;
   private publishingPoint?: CameraRecordingPublishingPointValue;
@@ -548,6 +552,15 @@ export class SecureVideoController extends EventEmitter
   public setClientCertificateNeedsUpdate(needsUpdate: boolean): void {
     this.clientCertificateManagementService?.updateCharacteristic(Characteristic.CameraClientCertificateStatus,
       encodeCameraClientCertificateStatus(needsUpdate).toString("base64"));
+  }
+
+  private ingestCredentialsComplete(): boolean {
+    return !!this.clientCertificate && !!this.ca && !!this.publishingPoint
+      && this.currentKeyNumber !== undefined && this.keys.has(this.currentKeyNumber);
+  }
+
+  private refreshClientCertificateNeedsUpdate(): void {
+    this.setClientCertificateNeedsUpdate(!this.ingestCredentialsComplete());
   }
 
   /** Ends the WebRTC streaming session with the given identifier and notifies the delegate. */
@@ -705,10 +718,18 @@ export class SecureVideoController extends EventEmitter
     this.externalCleanups.push(() => characteristic.removeListener(CharacteristicEventTypes.CHANGE, listener));
   }
 
+  private nextCMAFSessionNumber(): bigint {
+    this.cmafSessionNumber += 1n;
+    this.stateChangeDelegate?.();
+    return this.cmafSessionNumber;
+  }
+
   private configureCMAFIngestServices(): void {
     this.cmafIngest = new CMAFIngest(this.options.ingest!.delegate, {
       sensorUUID: this.options.sensor.uuid,
       media: this.ingestMediaDescription(),
+      userAgent: this.options.ingest!.userAgent ?? "HKSV/3.0 HAP-NodeJS-2.2.3 (HAP-NodeJS; HAP-NodeJS; 2.2.3)",
+      nextSessionId: () => this.nextCMAFSessionNumber(),
       credentials: () => this.ingestCredentials(),
       reportSessionStart: cmafSessionId => this.pushEvent({ type: CameraBufferEventType.CMAF_SESSION_START, cmafSessionId }),
       reportSessionStop: (cmafSessionId, detail) => {
@@ -736,6 +757,7 @@ export class SecureVideoController extends EventEmitter
     this.handleTLVWrite(buffer.getCharacteristic(Characteristic.CameraRecordingPublishingPoint), value => {
       this.publishingPoint = value.length ? decodeCameraRecordingPublishingPoint(value) : undefined;
       this.options.ingest?.delegate.updatePublishingPoint?.(this.publishingPoint);
+      this.refreshClientCertificateNeedsUpdate();
       this.stateChangeDelegate?.();
       return undefined;
     });
@@ -747,6 +769,7 @@ export class SecureVideoController extends EventEmitter
       if (!value.length) {
         this.keys.clear();
         this.currentKeyNumber = undefined;
+        this.refreshClientCertificateNeedsUpdate();
         this.stateChangeDelegate?.();
         return undefined;
       }
@@ -754,13 +777,13 @@ export class SecureVideoController extends EventEmitter
       this.keys.set(keyNumber, key);
       this.currentKeyNumber = keyNumber;
       keys.getCharacteristic(Characteristic.CameraKeyID).sendEventNotification(encodeCameraKeyID(keyNumber).toString("base64"));
+      this.refreshClientCertificateNeedsUpdate();
       this.stateChangeDelegate?.();
       return undefined;
     });
 
     const certificates = this.clientCertificateManagementService!;
-    certificates.setCharacteristic(Characteristic.CameraClientCertificateStatus,
-      encodeCameraClientCertificateStatus(!this.clientCertificate).toString("base64"));
+    this.refreshClientCertificateNeedsUpdate();
     this.handleTLVWrite(certificates.getCharacteristic(Characteristic.CameraClientCSR), value => {
       const nonce = decodeCameraClientCSRRequest(value);
       this.privateKey ??= generateClientKey();
@@ -776,7 +799,7 @@ export class SecureVideoController extends EventEmitter
       const { clientCertificate, ca } = value.length ? decodeCameraClientCertificate(value) : { clientCertificate: undefined, ca: undefined };
       this.clientCertificate = clientCertificate;
       this.ca = ca;
-      this.setClientCertificateNeedsUpdate(!clientCertificate);
+      this.refreshClientCertificateNeedsUpdate();
       this.options.ingest?.delegate.updateClientCertificate?.(!!clientCertificate);
       this.stateChangeDelegate?.();
       return undefined;
@@ -862,6 +885,7 @@ export class SecureVideoController extends EventEmitter
     this.keys.clear();
     this.currentKeyNumber = undefined;
     this.lastResponses.clear();
+    this.refreshClientCertificateNeedsUpdate();
   }
 
   public serialize(): SecureVideoControllerState | undefined {
@@ -883,6 +907,7 @@ export class SecureVideoController extends EventEmitter
       keys: [...this.keys.entries()].map(([keyNumber, key]) => ({ keyNumber: keyNumber.toString(), key: key.toString("base64") })),
       currentKeyNumber: this.currentKeyNumber?.toString(),
       eventSequenceNumber: this.eventSequenceNumber.toString(),
+      cmafSessionNumber: this.cmafSessionNumber.toString(),
     };
   }
 
@@ -912,9 +937,10 @@ export class SecureVideoController extends EventEmitter
     }
     this.currentKeyNumber = serialized.currentKeyNumber !== undefined ? BigInt(serialized.currentKeyNumber) : undefined;
     this.eventSequenceNumber = BigInt(serialized.eventSequenceNumber ?? "0");
+    this.cmafSessionNumber = BigInt(serialized.cmafSessionNumber ?? "0");
 
     this.bufferManagementService?.updateCharacteristic(Characteristic.BufferEventSequenceNumber, Number(this.eventSequenceNumber & 0xffffffffn));
-    this.setClientCertificateNeedsUpdate(!this.clientCertificate);
+    this.refreshClientCertificateNeedsUpdate();
     this.updateStatusActive();
   }
 
@@ -962,9 +988,9 @@ export class SecureVideoController extends EventEmitter
         recordingManagement: serviceMap.recordingManagement,
         operatingMode: serviceMap.cameraOperatingMode,
         dataStreamManagement: new DataStreamManagement(serviceMap.dataStreamTransportManagement),
-      });
+      }, true);
     } else {
-      this.recordingManagement = new RecordingManagement(recording.options, recording.delegate, eventTriggers);
+      this.recordingManagement = new RecordingManagement(recording.options, recording.delegate, eventTriggers, undefined, true);
       serviceMap.recordingManagement = this.recordingManagement.recordingManagementService;
       serviceMap.cameraOperatingMode = this.recordingManagement.operatingModeService;
       serviceMap.dataStreamTransportManagement = this.recordingManagement.dataStreamManagement.getService();

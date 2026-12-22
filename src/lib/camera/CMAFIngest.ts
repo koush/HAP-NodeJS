@@ -12,6 +12,7 @@ const debug = createDebug("HAP-NodeJS:SecureVideo:Ingest");
 const TRACK_NAME = "video";
 const FIRST_SEGMENT_NUMBER = 1001;
 const SEGMENT_DURATION_SECONDS = 2;
+const TARGET_DURATION_SECONDS = 15;
 const PLAYLIST_CONTENT_TYPE = "application/vnd.apple.mpegurl";
 
 // the HomeKit HomeHub derives the clip content key from the camera key with HKDF-SHA256, empty salt, and
@@ -46,6 +47,10 @@ export interface CMAFMediaDescription {
 export interface CMAFIngestContext {
   sensorUUID: string;
   media: CMAFMediaDescription;
+  /** the HKSV/3.0 User-Agent required by the iCloud ingest service on every request */
+  userAgent: string;
+  /** camera-owned, persistent, monotonically increasing clip session number (folder / clip id) */
+  nextSessionId(): bigint;
   credentials(): SecureVideoIngestCredentials;
   reportSessionStart(cmafSessionId: bigint): void;
   /** `detail` summarizes the optional playlist requests, for logging only */
@@ -67,6 +72,7 @@ export interface ClipKey {
 
 interface UploadSession {
   clipId: bigint;
+  cmafSessionId: bigint;
   startedAt: Date;
   abort: AbortController;
   /** no further hub command is expected, the session is dropped once the upload ends */
@@ -82,13 +88,14 @@ interface PutResult {
   body: string;
 }
 
-function put(client: http2.ClientHttp2Session, path: string, body: Buffer, contentType: string): Promise<PutResult> {
+function put(client: http2.ClientHttp2Session, path: string, body: Buffer, contentType: string, headers: Record<string, string>): Promise<PutResult> {
   return new Promise((resolve, reject) => {
     const request = client.request({
       ":method": "PUT",
       ":path": path,
       "content-type": contentType,
       "content-length": body.length,
+      ...headers,
     });
 
     let status = 0;
@@ -117,7 +124,7 @@ function put(client: http2.ClientHttp2Session, path: string, body: Buffer, conte
 export function deriveClipKey(keyNumber: bigint, cameraKey: Buffer): ClipKey {
   const keyId = (keyNumber << 16n) | (KEY_TYPE_CMAF << 14n);
   return {
-    keyIdString: keyId.toString(16).padStart(16, "0"),
+    keyIdString: keyId.toString(16),
     contentKey: Buffer.from(crypto.hkdfSync("sha256", cameraKey, Buffer.alloc(0), CONTENT_KEY_INFO, CONTENT_KEY_LENGTH)),
   };
 }
@@ -144,16 +151,20 @@ export function sealSegment(key: ClipKey, plaintext: Buffer): Buffer {
  *
  * @group Camera Secure Video
  */
-export function sealSessionValue(key: ClipKey, plaintext: string): string {
-  const { iv, ciphertext, tag } = seal(key, Buffer.from(plaintext, "utf8"));
+export function sealStart(key: ClipKey, startedAt: Date): string {
+  const { iv, ciphertext, tag } = seal(key, Buffer.from(startedAt.toISOString(), "utf8"));
   const value = {
     method: "AES-256-GCM",
-    initializationVector: iv.toString("base64"),
+    iv: iv.toString("base64"),
     ciphertext: ciphertext.toString("base64"),
     tag: tag.toString("base64"),
-    keyIDString: key.keyIdString,
+    kid: key.keyIdString,
   };
-  return Buffer.from(JSON.stringify(value)).toString("base64");
+  return Buffer.from(JSON.stringify(value), "utf8").toString("base64");
+}
+
+function keyAttributes(key: ClipKey): string {
+  return `METHOD=AES-256-GCM,URI="hksv3:${key.keyIdString}.key"`;
 }
 
 /**
@@ -162,16 +173,15 @@ export function sealSessionValue(key: ClipKey, plaintext: string): string {
  * @group Camera Secure Video
  */
 export function buildMultivariantPlaylist(key: ClipKey, startedAt: Date, sensorUUID: string, media: CMAFMediaDescription): string {
-  const timestamp = startedAt.toISOString().replace(/\.\d{3}Z$/, "Z");
   const { codecs, width, height, bitrate } = media;
   return [
     "#EXTM3U",
-    "#EXT-X-VERSION:7",
+    "#EXT-X-VERSION:11",
     "#EXT-X-INDEPENDENT-SEGMENTS",
-    `#EXT-X-SESSION-KEY:METHOD=AES-256-GCM,URI="${key.keyIdString}"`,
-    `#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",VALUE="${sealSessionValue(key, timestamp)}"`,
-    `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${sensorUUID}"`,
-    `#EXT-X-STREAM-INF:BANDWIDTH=${bitrate},CODECS="${codecs}",RESOLUTION=${width}x${height}`,
+    `#EXT-X-SESSION-KEY:${keyAttributes(key)}`,
+    `#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",VALUE="${sealStart(key, startedAt)}"`,
+    `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${sensorUUID.toUpperCase()}"`,
+    `#EXT-X-STREAM-INF:BANDWIDTH=${bitrate},AVERAGE-BANDWIDTH=${bitrate},CODECS="${codecs}",RESOLUTION=${width}x${height}`,
     `${TRACK_NAME}/index.m3u8`,
     "",
   ].join("\n");
@@ -183,19 +193,18 @@ export function buildMultivariantPlaylist(key: ClipKey, startedAt: Date, sensorU
  * @group Camera Secure Video
  */
 export function buildMediaPlaylist(key: ClipKey, durations: number[], ended: boolean): string {
-  const targetDuration = Math.ceil(Math.max(SEGMENT_DURATION_SECONDS, ...durations));
   const lines = [
     "#EXTM3U",
-    "#EXT-X-VERSION:7",
-    `#EXT-X-TARGETDURATION:${targetDuration}`,
+    "#EXT-X-VERSION:11",
+    `#EXT-X-TARGETDURATION:${TARGET_DURATION_SECONDS}`,
     `#EXT-X-MEDIA-SEQUENCE:${FIRST_SEGMENT_NUMBER}`,
     "#EXT-X-PLAYLIST-TYPE:EVENT",
     "#EXT-X-INDEPENDENT-SEGMENTS",
-    `#EXT-X-KEY:METHOD=AES-256-GCM,URI="${key.keyIdString}"`,
+    `#EXT-X-KEY:${keyAttributes(key)}`,
     `#EXT-X-MAP:URI="${TRACK_NAME}.init"`,
   ];
   durations.forEach((duration, index) => {
-    lines.push(`#EXTINF:${duration.toFixed(3)},`, `segment_${FIRST_SEGMENT_NUMBER + index}.m4s`);
+    lines.push(`#EXTINF:${duration.toFixed(6)},`, `segment_${FIRST_SEGMENT_NUMBER + index}.m4s`);
   });
   if (ended) {
     lines.push("#EXT-X-ENDLIST");
@@ -271,6 +280,7 @@ export class CMAFIngest {
       if (existing) {
         existing.finalize = true;
         existing.stopRequested = true;
+        existing.abort.abort();
         if (existing.finished) {
           this.sessions.delete(request.sessionId);
         }
@@ -284,8 +294,10 @@ export class CMAFIngest {
       return existing.clipId;
     }
 
+    const cmafSessionId = this.context.nextSessionId();
     const session: UploadSession = {
-      clipId: crypto.randomBytes(8).readBigUInt64LE(),
+      clipId: cmafSessionId,
+      cmafSessionId,
       startedAt: ntpToDate(request.start),
       abort: new AbortController(),
       finalize: request.command === BufferUploadCommandType.START_AND_STOP,
@@ -312,7 +324,7 @@ export class CMAFIngest {
   }
 
   private async upload(request: BufferUploadCommandRequest, session: UploadSession): Promise<void> {
-    const cmafSessionId = request.sessionId;
+    const cmafSessionId = session.cmafSessionId;
     const credentials = this.context.credentials();
     const { publishingPoint, privateKey, clientCertificate, ca } = credentials;
     const cameraKey = credentials.keys.find(entry => entry.keyNumber === credentials.currentKeyNumber) ?? credentials.keys.at(-1);
@@ -324,6 +336,7 @@ export class CMAFIngest {
 
     const clipKey = deriveClipKey(cameraKey.keyNumber, cameraKey.key);
     const url = new URL(publishingPoint.url);
+    const userAgent = this.context.userAgent;
     const client = http2.connect(url.origin, {
       key: privateKey,
       cert: [toPem(clientCertificate), ...(ca ? [toPem(ca)] : [])].join(""),
@@ -352,41 +365,46 @@ export class CMAFIngest {
       const media = first.value.media ?? this.context.media;
       const startedAt = first.value.startedAt ?? session.startedAt;
       const durations: number[] = [];
-      const notes: string[] = [];
 
-      if (!(await this.putChecked(cmafSessionId, client, initPath, sealSegment(clipKey, first.value.data), "video/mp4"))) {
+      if (!(await this.putChecked(cmafSessionId, client, multivariantPath,
+        Buffer.from(buildMultivariantPlaylist(clipKey, startedAt, this.context.sensorUUID, media)), PLAYLIST_CONTENT_TYPE, userAgent))) {
         return;
       }
-      // DASH-IF ingest interface 1 takes the init and media segments only, the playlists are interface 2 extras the
-      // publishing point may reject, so their outcome is reported but does not end the upload
-      await this.putOptional(client, mediaPlaylistPath, Buffer.from(buildMediaPlaylist(clipKey, durations, false)), PLAYLIST_CONTENT_TYPE, notes);
-      const multivariant = Buffer.from(buildMultivariantPlaylist(clipKey, startedAt, this.context.sensorUUID, media));
-      await this.putOptional(client, multivariantPath, multivariant, PLAYLIST_CONTENT_TYPE, notes);
+      if (!(await this.putChecked(cmafSessionId, client, mediaPlaylistPath,
+        Buffer.from(buildMediaPlaylist(clipKey, durations, false)), PLAYLIST_CONTENT_TYPE, userAgent))) {
+        return;
+      }
+      if (!(await this.putChecked(cmafSessionId, client, initPath,
+        sealSegment(clipKey, first.value.data), "video/mp4", userAgent))) {
+        return;
+      }
 
       let finished = false;
       for await (const segment of clip) {
         if (segment.type !== "media") {
           continue;
         }
+        const duration = segment.duration ?? SEGMENT_DURATION_SECONDS;
         const segmentPath = `${base}${TRACK_NAME}/segment_${FIRST_SEGMENT_NUMBER + index}.m4s`;
-        if (!(await this.putChecked(cmafSessionId, client, segmentPath, sealSegment(clipKey, segment.data), "video/iso.segment"))) {
+        if (!(await this.putChecked(cmafSessionId, client, segmentPath,
+          sealSegment(clipKey, segment.data), "video/iso.segment", userAgent,
+          { "x-extinf-duration": duration.toFixed(5) }))) {
           return;
         }
         index++;
-        durations.push(segment.duration ?? SEGMENT_DURATION_SECONDS);
+        durations.push(duration);
         finished = session.stopRequested || !!segment.last;
-        await this.putOptional(client, mediaPlaylistPath, Buffer.from(buildMediaPlaylist(clipKey, durations, finished)), PLAYLIST_CONTENT_TYPE, notes);
         if (finished) {
           break;
         }
       }
 
-      // the generator ended on its own (source stopped or reached the stop timestamp) without a final fragment flag
-      if (!finished) {
-        await this.putOptional(client, mediaPlaylistPath, Buffer.from(buildMediaPlaylist(clipKey, durations, true)), PLAYLIST_CONTENT_TYPE, notes);
+      if (!(await this.putChecked(cmafSessionId, client, mediaPlaylistPath,
+        Buffer.from(buildMediaPlaylist(clipKey, durations, true)), PLAYLIST_CONTENT_TYPE, userAgent))) {
+        return;
       }
 
-      this.context.reportSessionStop(cmafSessionId, notes.length ? notes.join(" | ") : undefined);
+      this.context.reportSessionStop(cmafSessionId, finished ? "stopped by hub" : undefined);
       debug("session %s finished after %d segments", cmafSessionId, index);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -398,17 +416,10 @@ export class CMAFIngest {
     }
   }
 
-  private async putOptional(client: http2.ClientHttp2Session, path: string, body: Buffer, contentType: string, notes: string[]): Promise<void> {
-    const result = await put(client, path, body, contentType);
-    const note = `PUT ${path.slice(path.indexOf("session_"))} -> ${result.status}${result.body ? ` ${result.body}` : ""}`;
-    if (!notes.includes(note)) {
-      notes.push(note);
-    }
-  }
-
-  private async putChecked(cmafSessionId: bigint, client: http2.ClientHttp2Session, path: string, body: Buffer, contentType: string): Promise<boolean> {
-    const result = await put(client, path, body, contentType);
-    if (result.status >= 200 && result.status < 300) {
+  private async putChecked(cmafSessionId: bigint, client: http2.ClientHttp2Session, path: string, body: Buffer, contentType: string,
+    userAgent: string, headers: Record<string, string> = {}): Promise<boolean> {
+    const result = await put(client, path, body, contentType, { "user-agent": userAgent, ...headers });
+    if ((result.status >= 200 && result.status < 300) || result.status === 208) {
       return true;
     }
     const detail = `PUT ${path.slice(path.indexOf("session_"))} (${body.length} bytes) -> ${result.status} ${result.body}`.trim();
