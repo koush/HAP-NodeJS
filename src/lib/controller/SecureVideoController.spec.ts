@@ -209,6 +209,7 @@ describe("SecureVideoController", () => {
     const state = JSON.parse(JSON.stringify(controller.serialize()));
     controller.handleFactoryReset();
     expect(controller.serialize()!.privateKey).toBeUndefined();
+    expect(certificates.getCharacteristic(Characteristic.CameraClientCertificateStatus).value).toBe("AQEB");
 
     controller.deserialize(state);
     const restored = controller.serialize()!;

@@ -885,6 +885,7 @@ export class SecureVideoController extends EventEmitter
     this.keys.clear();
     this.currentKeyNumber = undefined;
     this.lastResponses.clear();
+    this.refreshClientCertificateNeedsUpdate();
   }
 
   public serialize(): SecureVideoControllerState | undefined {

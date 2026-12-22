@@ -194,6 +194,81 @@ describe("CMAFIngest", () => {
     }
   });
 
+  test("STOP aborts the clip generator and closes the upload", async () => {
+    const requests: { path: string, headers: Record<string, string>, body: Buffer }[] = [];
+    const client = {
+      on() { return this; },
+      close() { },
+      request(options: Record<string, string>) {
+        const request = new EventEmitter() as EventEmitter & { end(body: Buffer): void };
+        request.end = body => {
+          requests.push({ path: options[":path"], headers: options, body });
+          process.nextTick(() => {
+            request.emit("response", { ":status": 201 });
+            request.emit("data", Buffer.from("created"));
+            request.emit("end");
+          });
+        };
+        return request;
+      },
+    };
+    const connect = jest.spyOn(http2, "connect").mockReturnValue(client as any);
+    let aborted = false;
+    let stopped: () => void;
+    const done = new Promise<void>(resolve => stopped = resolve);
+
+    const ingest = new CMAFIngest({
+      async *streamClip(request) {
+        yield { type: "init" as const, data: Buffer.from("init"), startedAt: new Date() };
+        await new Promise<void>(resolve => {
+          if (request.signal.aborted)
+            return resolve();
+          request.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        aborted = true;
+      },
+    }, {
+      sensorUUID: "6d3b7b46-8a7d-4a8f-9c5a-1f7e0f0c0b1a",
+      media: { codecs: "hvc1.1.6.L120.B0", width: 3840, height: 2160, bitrate: 4500000 },
+      userAgent: "HKSV/3.0 Test-1.0 (Test; Camera; 1.0)",
+      nextSessionId: () => 9n,
+      credentials: () => ({
+        publishingPoint: { url: "https://ingest.test/point/", serverCACertificates: [Buffer.from("ca")] },
+        privateKey: "private-key",
+        clientCertificate: Buffer.from("certificate"),
+        keys: [{ keyNumber: 0x1234n, key: Buffer.alloc(32, 1) }],
+        currentKeyNumber: 0x1234n,
+      }),
+      reportSessionStart() { },
+      reportSessionStop() { stopped(); },
+      reportError(_id, error, detail) { throw new Error(`${error}: ${detail}`); },
+    });
+
+    try {
+      const clipId = ingest.handleUploadCommand({
+        sessionId: 77n,
+        command: 1 as any,
+        start: (BigInt(Math.floor(Date.now() / 1000) + 2_208_988_800) << 32n),
+      });
+      expect(clipId).toBe(9n);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(requests.map(request => request.path)).toEqual([
+        "/point/session_9/index.m3u8",
+        "/point/session_9/video/index.m3u8",
+        "/point/session_9/video/video.init",
+      ]);
+      expect(ingest.handleUploadCommand({ sessionId: 77n, command: 3 as any })).toBe(9n);
+      await done;
+      expect(aborted).toBe(true);
+      expect(requests[requests.length - 1].path).toBe("/point/session_9/video/index.m3u8");
+      expect(requests[requests.length - 1].body.toString()).toContain("#EXT-X-ENDLIST");
+    }
+    finally {
+      ingest.destroy();
+      connect.mockRestore();
+    }
+  });
+
   test("converts ntp timestamps", () => {
     const unixSeconds = Math.floor(Date.UTC(2026, 8, 14, 14, 54, 44) / 1000);
     const ntp = (BigInt(unixSeconds) + 2_208_988_800n) << 32n;

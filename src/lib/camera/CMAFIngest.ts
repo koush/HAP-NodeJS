@@ -280,6 +280,7 @@ export class CMAFIngest {
       if (existing) {
         existing.finalize = true;
         existing.stopRequested = true;
+        existing.abort.abort();
         if (existing.finished) {
           this.sessions.delete(request.sessionId);
         }
