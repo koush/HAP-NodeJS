@@ -49,6 +49,8 @@ export interface CMAFIngestContext {
   media: CMAFMediaDescription;
   /** the HKSV/3.0 User-Agent required by the iCloud ingest service on every request */
   userAgent: string;
+  /** camera-owned, persistent, monotonically increasing clip session number (folder / clip id) */
+  nextSessionId(): bigint;
   credentials(): SecureVideoIngestCredentials;
   reportSessionStart(cmafSessionId: bigint): void;
   /** `detail` summarizes the optional playlist requests, for logging only */
@@ -70,6 +72,7 @@ export interface ClipKey {
 
 interface UploadSession {
   clipId: bigint;
+  cmafSessionId: bigint;
   startedAt: Date;
   abort: AbortController;
   /** no further hub command is expected, the session is dropped once the upload ends */
@@ -290,8 +293,10 @@ export class CMAFIngest {
       return existing.clipId;
     }
 
+    const cmafSessionId = this.context.nextSessionId();
     const session: UploadSession = {
-      clipId: crypto.randomBytes(8).readBigUInt64LE(),
+      clipId: cmafSessionId,
+      cmafSessionId,
       startedAt: ntpToDate(request.start),
       abort: new AbortController(),
       finalize: request.command === BufferUploadCommandType.START_AND_STOP,
@@ -318,7 +323,7 @@ export class CMAFIngest {
   }
 
   private async upload(request: BufferUploadCommandRequest, session: UploadSession): Promise<void> {
-    const cmafSessionId = request.sessionId;
+    const cmafSessionId = session.cmafSessionId;
     const credentials = this.context.credentials();
     const { publishingPoint, privateKey, clientCertificate, ca } = credentials;
     const cameraKey = credentials.keys.find(entry => entry.keyNumber === credentials.currentKeyNumber) ?? credentials.keys.at(-1);

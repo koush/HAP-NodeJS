@@ -239,6 +239,18 @@ describe("SecureVideoController", () => {
     expect(controller.clientCertificateManagementService!.getCharacteristic(Characteristic.CameraClientCertificateStatus).value).toBe("AQEB");
   });
 
+  test("allocates and persists monotonic CMAF session numbers across factory reset", () => {
+    const next = () => (controller as any).nextCMAFSessionNumber();
+    expect(next()).toBe(1n);
+    expect(next()).toBe(2n);
+    const state = JSON.parse(JSON.stringify(controller.serialize()));
+    expect(state.cmafSessionNumber).toBe("2");
+    controller.handleFactoryReset();
+    expect(next()).toBe(3n);
+    controller.deserialize(state);
+    expect(next()).toBe(3n);
+  });
+
   test("factory reset preserves a default recording configuration in slim mode", () => {
     const spy = jest.spyOn(recordingDelegate, "updateRecordingConfiguration");
     spy.mockClear();

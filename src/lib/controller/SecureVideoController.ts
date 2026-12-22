@@ -379,6 +379,7 @@ export interface SecureVideoControllerState {
   keys: { keyNumber: string, key: string }[];
   currentKeyNumber?: string;
   eventSequenceNumber: string;
+  cmafSessionNumber?: string;
 }
 
 /**
@@ -449,6 +450,7 @@ export class SecureVideoController extends EventEmitter
 
   private events: CameraBufferEvent[] = [];
   private eventSequenceNumber = 0n;
+  private cmafSessionNumber = 0n;
 
   private zones?: CameraZonesValue;
   private publishingPoint?: CameraRecordingPublishingPointValue;
@@ -716,11 +718,18 @@ export class SecureVideoController extends EventEmitter
     this.externalCleanups.push(() => characteristic.removeListener(CharacteristicEventTypes.CHANGE, listener));
   }
 
+  private nextCMAFSessionNumber(): bigint {
+    this.cmafSessionNumber += 1n;
+    this.stateChangeDelegate?.();
+    return this.cmafSessionNumber;
+  }
+
   private configureCMAFIngestServices(): void {
     this.cmafIngest = new CMAFIngest(this.options.ingest!.delegate, {
       sensorUUID: this.options.sensor.uuid,
       media: this.ingestMediaDescription(),
       userAgent: this.options.ingest!.userAgent ?? "HKSV/3.0 HAP-NodeJS-2.2.3 (HAP-NodeJS; HAP-NodeJS; 2.2.3)",
+      nextSessionId: () => this.nextCMAFSessionNumber(),
       credentials: () => this.ingestCredentials(),
       reportSessionStart: cmafSessionId => this.pushEvent({ type: CameraBufferEventType.CMAF_SESSION_START, cmafSessionId }),
       reportSessionStop: (cmafSessionId, detail) => {
@@ -897,6 +906,7 @@ export class SecureVideoController extends EventEmitter
       keys: [...this.keys.entries()].map(([keyNumber, key]) => ({ keyNumber: keyNumber.toString(), key: key.toString("base64") })),
       currentKeyNumber: this.currentKeyNumber?.toString(),
       eventSequenceNumber: this.eventSequenceNumber.toString(),
+      cmafSessionNumber: this.cmafSessionNumber.toString(),
     };
   }
 
@@ -926,6 +936,7 @@ export class SecureVideoController extends EventEmitter
     }
     this.currentKeyNumber = serialized.currentKeyNumber !== undefined ? BigInt(serialized.currentKeyNumber) : undefined;
     this.eventSequenceNumber = BigInt(serialized.eventSequenceNumber ?? "0");
+    this.cmafSessionNumber = BigInt(serialized.cmafSessionNumber ?? "0");
 
     this.bufferManagementService?.updateCharacteristic(Characteristic.BufferEventSequenceNumber, Number(this.eventSequenceNumber & 0xffffffffn));
     this.refreshClientCertificateNeedsUpdate();
