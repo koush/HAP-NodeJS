@@ -12,6 +12,7 @@ import {
 } from "../datastream";
 import * as uuid from "../util/uuid";
 
+import type { ResourceRequestReason } from "../controller/CameraController";
 import type { SnapshotRequest } from "./RTPStreamManagement";
 
 const debug = createDebug("HAP-NodeJS:SecureVideo:Snapshot");
@@ -55,6 +56,7 @@ export type SecureVideoSnapshotHandler = (request?: SnapshotRequest) => Promise<
 interface SnapshotTransfer {
   connection: DataStreamConnection;
   streamId: number;
+  reason?: ResourceRequestReason;
   timer?: ReturnType<typeof setTimeout>;
   onClose: () => void;
   sent: boolean;
@@ -73,8 +75,8 @@ export class HDSSnapshotTransport {
 
   constructor(
     private readonly dataStreamManagement: DataStreamManagement,
-    private readonly snapshot: SecureVideoSnapshotHandler,
-    private readonly isActive: () => boolean,
+    private readonly snapshot: SecureVideoSnapshotHandler | undefined,
+    private readonly isActive: (reason?: ResourceRequestReason) => boolean,
     private readonly sensors?: ReadonlyMap<string, SecureVideoSnapshotHandler>,
   ) {
     dataStreamManagement.onRequestMessage(Protocols.DATA_SEND, Topics.OPEN, this.onOpen);
@@ -90,9 +92,13 @@ export class HDSSnapshotTransport {
     this.closeAll();
   }
 
-  closeAll(): void {
+  closeAll(onlyDisallowed = false): void {
+    // A request after a privacy change must never join a capture from before the change.
+    this.captures.clear();
     for (const transfer of [...this.transfers]) {
-      this.finish(transfer, HDSProtocolSpecificErrorReason.CANCELLED);
+      if (!onlyDisallowed || !this.isActive(transfer.reason)) {
+        this.finish(transfer, HDSProtocolSpecificErrorReason.CANCELLED);
+      }
     }
   }
 
@@ -130,8 +136,15 @@ export class HDSSnapshotTransport {
       this.reject(connection, id, HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE);
       return;
     }
-    if (!this.isActive()) {
+    const reason = message.metadata?.reason;
+    if (!this.isActive(reason)) {
       this.reject(connection, id, HDSProtocolSpecificErrorReason.NOT_ALLOWED);
+      return;
+    }
+    const sensor = cameraSensorId(message.metadata?.sensorUUID);
+    const handler = this.sensors && message.metadata?.sensorUUID != null ? sensor && this.sensors.get(sensor) : this.snapshot;
+    if (!handler) {
+      this.reject(connection, id, HDSProtocolSpecificErrorReason.UNSUPPORTED);
       return;
     }
     const ids = cameraStreamIds(connection);
@@ -140,7 +153,7 @@ export class HDSSnapshotTransport {
       return;
     }
 
-    const transfer: SnapshotTransfer = { connection, streamId: message.streamId, sent: false, onClose: () => this.finish(transfer) };
+    const transfer: SnapshotTransfer = { connection, streamId: message.streamId, reason, sent: false, onClose: () => this.finish(transfer) };
     ids.add(transfer.streamId);
     this.transfers.add(transfer);
     connection.once("closed", transfer.onClose);
@@ -153,15 +166,16 @@ export class HDSSnapshotTransport {
       return;
     }
 
-    const sensor = cameraSensorId(message.metadata?.sensorUUID);
-    this.sendImage(transfer, (sensor && this.sensors?.get(sensor)) || this.snapshot);
+    this.sendImage(transfer, handler);
   }
 
   private captureSnapshot(handler: SecureVideoSnapshotHandler): Promise<Buffer> {
     let capture = this.captures.get(handler);
     if (!capture) {
       capture = handler().finally(() => {
-        this.captures.delete(handler);
+        if (this.captures.get(handler) === capture) {
+          this.captures.delete(handler);
+        }
       });
       this.captures.set(handler, capture);
     }
@@ -174,7 +188,7 @@ export class HDSSnapshotTransport {
       if (!this.transfers.has(transfer)) {
         return;
       }
-      if (!this.isActive()) {
+      if (!this.isActive(transfer.reason)) {
         this.finish(transfer, HDSProtocolSpecificErrorReason.NOT_ALLOWED);
         return;
       }

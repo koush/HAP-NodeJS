@@ -556,7 +556,13 @@ export class RecordingManagement {
         hksvDebug("Active onSet: recordingActive -> %s", !!value);
         this.updateActive(!!value);
       })
-      .on(CharacteristicEventTypes.CHANGE, () => this.stateChangeDelegate?.())
+      .on(CharacteristicEventTypes.CHANGE, change => {
+        // Programmatic characteristic updates do not run the HAP setter.
+        if (this.recordingActive !== !!change.newValue) {
+          this.updateActive(!!change.newValue);
+        }
+        this.stateChangeDelegate?.();
+      })
       .setProps({ adminOnlyAccess: [Access.WRITE] });
 
     this.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive)
@@ -638,7 +644,13 @@ export class RecordingManagement {
     }
 
     const named = cameraSensorId(message.metadata?.sensorUUID);
-    const sensor = named && this.sensorDelegates.has(named) ? named : this.sensorDelegates.keys().next().value!;
+    if (this.sensorDelegates.size > 1 && message.metadata?.sensorUUID != null && (!named || !this.sensorDelegates.has(named))) {
+      connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
+        status: HDSProtocolSpecificErrorReason.UNSUPPORTED,
+      });
+      return;
+    }
+    const sensor = this.sensorDelegates.size > 1 && named ? named : this.sensorDelegates.keys().next().value!;
     const ids = cameraStreamIds(connection);
     if (this.recordingStreams.has(sensor) || ids.has(streamId)) {
       debug("[HDS %s] Camera sensor or stream ID %d is already in use", connection.remoteAddress, streamId);
@@ -1025,6 +1037,7 @@ export class RecordingManagement {
   handleFactoryReset(): void {
     hksvDebug("handleFactoryReset: clearing selectedConfiguration and resetting recording state");
     this.selectedConfiguration = undefined;
+    this.recordingActive = false;
     this.recordingManagementService.updateCharacteristic(Characteristic.Active, false);
     this.recordingManagementService.updateCharacteristic(Characteristic.RecordingAudioActive, false);
 
@@ -1332,12 +1345,12 @@ class CameraRecordingStream extends EventEmitter {
       // @ts-expect-error: forceConsistentCasingInFileNames compiler option
       this.connection.remoteAddress, this.streamId, reason ? HDSProtocolSpecificErrorReason[reason] : "CLOSED");
 
-    // the `isConsideredClosed` check just ensures that the won't ever throw here and that `handledClosed` is always executed.
-    if (!this.connection.isConsideredClosed()) {
-      this.connection.sendEvent(Protocols.DATA_SEND, Topics.CLOSE, {
-        streamId: this.streamId,
-        reason: reason,
-      });
+    try {
+      if (!this.connection.isConsideredClosed()) {
+        this.connection.sendEvent(Protocols.DATA_SEND, Topics.CLOSE, { streamId: this.streamId, reason });
+      }
+    } catch (error) {
+      debug("Unable to notify controller of recording close: %s", error);
     }
 
     this.handleClosed(() => this.delegate.closeRecordingStream(this.streamId, reason));
