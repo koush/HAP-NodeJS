@@ -1,6 +1,13 @@
 import { DataStreamParser, DataStreamReader, DataStreamWriter, Float64 } from "./DataStreamParser";
 
 describe("DataStreamParser", () => {
+  test.each([0, 1, 16, 32, 33])("round-trips %i bytes in a dictionary", length => {
+    const writer = new DataStreamWriter();
+    const message = { metadata: { sensorUUID: Buffer.alloc(length, 1) }, streamId: 2 };
+    DataStreamParser.encode(message, writer);
+    expect(DataStreamParser.decode(new DataStreamReader(writer.getData()))).toEqual(message);
+  });
+
   describe("writeNumber Int32 range check", () => {
     test("should encode numbers in Int32 range as Int32, not Int64", () => {
       const writer = new DataStreamWriter();
