@@ -23,6 +23,7 @@ const KEY_TYPE_CMAF = 1n;
 const IV_LENGTH = 16;
 const TAG_LENGTH = 16;
 const NTP_EPOCH_OFFSET_SECONDS = 2_208_988_800;
+const NTP_SECOND = 1n << 32n;
 
 /**
  * Media description the controller advertises in the HLS multivariant playlist.
@@ -75,6 +76,9 @@ interface UploadSession {
   cmafSessionId: bigint;
   startedAt: Date;
   abort: AbortController;
+  /** Privacy shutdown cancels any pending PUTs. A normal hub STOP still finalizes the playlist. */
+  cancelled?: boolean;
+  client?: http2.ClientHttp2Session;
   /** no further hub command is expected, the session is dropped once the upload ends */
   finalize: boolean;
   /** the hub sent stop, the upload ends with the next fragment */
@@ -112,6 +116,7 @@ function put(client: http2.ClientHttp2Session, path: string, body: Buffer, conte
       resolve({ status, body: response });
     });
     request.on("error", reject);
+    request.on("close", () => reject(new Error("ingest request closed before response")));
     request.end(body);
   });
 }
@@ -227,6 +232,43 @@ export function ntpToDate(ntp: bigint | undefined): Date {
   return new Date((seconds + fraction) * 1000);
 }
 
+/**
+ * The hub advances from the first producer time by whole milliseconds. Its activity and upload commands
+ * omit the sensor UUID, so give each sensor a distinct fraction of a millisecond in the HDS fragment.
+ * @group Camera Secure Video
+ */
+export function stampSensorTime(data: Buffer, index: number, count: number): Buffer {
+  if (count <= 1) {
+    return data;
+  }
+  let stamped: Buffer | undefined;
+  for (let offset = 0; offset + 8 <= data.length;) {
+    const size = data.readUInt32BE(offset);
+    if (size < 8 || offset + size > data.length) {
+      break;
+    }
+    // FFmpeg writes top-level prft boxes. Never search inside the encoded media or mutate a delegate's buffer.
+    if (size >= 28 && data.toString("latin1", offset + 4, offset + 8) === "prft") {
+      const time = data.readBigUInt64BE(offset + 16);
+      const ms = (time * 1000n + NTP_SECOND / 2n) / NTP_SECOND;
+      const slot = BigInt(index) * NTP_SECOND / (1000n * BigInt(count));
+      stamped ??= Buffer.from(data);
+      stamped.writeBigUInt64BE(BigInt.asUintN(64, ms * NTP_SECOND / 1000n + slot), offset + 16);
+    }
+    offset += size;
+  }
+  return stamped ?? data;
+}
+
+/**
+ * Round to the nearest sensor slot, wrapping a timestamp just below a whole millisecond back to sensor zero.
+ * @group Camera Secure Video
+ */
+export function sensorIndexForTime(start: bigint, count: number): number {
+  const fraction = BigInt.asUintN(32, start * 1000n);
+  return Number((fraction * BigInt(count) + NTP_SECOND / 2n) / NTP_SECOND) % count;
+}
+
 function trailingSlash(pathname: string): string {
   return pathname.endsWith("/") ? pathname : `${pathname}/`;
 }
@@ -273,6 +315,19 @@ export class CMAFIngest {
 
   constructor(private readonly delegate: CMAFRecordingDelegate, private readonly context: CMAFIngestContext) {}
 
+  /** Only a new Start needs a timestamp. Retries and Stop belong to the original hub session. */
+  static routeUploadCommand(ingests: readonly (CMAFIngest | undefined)[], request: BufferUploadCommandRequest): bigint {
+    const existing = ingests.find(ingest => ingest?.sessions.has(request.sessionId));
+    if (existing) {
+      return existing.handleUploadCommand(request);
+    }
+    if (ingests.length > 1 && request.start === undefined) {
+      return 0n;
+    }
+    const index = request.start === undefined ? 0 : sensorIndexForTime(request.start, ingests.length);
+    return ingests[index]?.handleUploadCommand(request) ?? 0n;
+  }
+
   handleUploadCommand(request: BufferUploadCommandRequest): bigint {
     const existing = this.sessions.get(request.sessionId);
 
@@ -309,7 +364,7 @@ export class CMAFIngest {
     // the session ends with the hub's stop command, which may arrive after the upload itself ended
     this.upload(request, session).finally(() => {
       session.finished = true;
-      if (session.finalize) {
+      if (session.finalize && this.sessions.get(request.sessionId) === session) {
         this.sessions.delete(request.sessionId);
       }
     });
@@ -318,7 +373,9 @@ export class CMAFIngest {
 
   destroy(): void {
     for (const session of this.sessions.values()) {
+      session.cancelled = true;
       session.abort.abort();
+      session.client?.destroy?.();
     }
     this.sessions.clear();
   }
@@ -342,6 +399,7 @@ export class CMAFIngest {
       cert: [toPem(clientCertificate), ...(ca ? [toPem(ca)] : [])].join(""),
       ca: publishingPoint.serverCACertificates.map(toPem),
     });
+    session.client = client;
     client.on("error", error => debug("http2 session error: %s", error.message));
 
     // the ingest edge routes exactly session_<N>/index.m3u8, session_<N>/<track>/index.m3u8,
@@ -358,6 +416,9 @@ export class CMAFIngest {
     let index = 0;
     try {
       const first = await clip.next();
+      if (session.cancelled) {
+        return;
+      }
       if (first.done || first.value.type !== "init") {
         throw new Error("delegate did not yield an init segment first");
       }
@@ -366,27 +427,30 @@ export class CMAFIngest {
       const startedAt = first.value.startedAt ?? session.startedAt;
       const durations: number[] = [];
 
-      if (!(await this.putChecked(cmafSessionId, client, multivariantPath,
+      if (!(await this.putChecked(session, client, multivariantPath,
         Buffer.from(buildMultivariantPlaylist(clipKey, startedAt, this.context.sensorUUID, media)), PLAYLIST_CONTENT_TYPE, userAgent))) {
         return;
       }
-      if (!(await this.putChecked(cmafSessionId, client, mediaPlaylistPath,
+      if (!(await this.putChecked(session, client, mediaPlaylistPath,
         Buffer.from(buildMediaPlaylist(clipKey, durations, false)), PLAYLIST_CONTENT_TYPE, userAgent))) {
         return;
       }
-      if (!(await this.putChecked(cmafSessionId, client, initPath,
+      if (!(await this.putChecked(session, client, initPath,
         sealSegment(clipKey, first.value.data), "video/mp4", userAgent))) {
         return;
       }
 
       let finished = false;
       for await (const segment of clip) {
+        if (session.cancelled) {
+          return;
+        }
         if (segment.type !== "media") {
           continue;
         }
         const duration = segment.duration ?? SEGMENT_DURATION_SECONDS;
         const segmentPath = `${base}${TRACK_NAME}/segment_${FIRST_SEGMENT_NUMBER + index}.m4s`;
-        if (!(await this.putChecked(cmafSessionId, client, segmentPath,
+        if (!(await this.putChecked(session, client, segmentPath,
           sealSegment(clipKey, segment.data), "video/iso.segment", userAgent,
           { "x-extinf-duration": duration.toFixed(5) }))) {
           return;
@@ -399,31 +463,42 @@ export class CMAFIngest {
         }
       }
 
-      if (!(await this.putChecked(cmafSessionId, client, mediaPlaylistPath,
+      if (!(await this.putChecked(session, client, mediaPlaylistPath,
         Buffer.from(buildMediaPlaylist(clipKey, durations, true)), PLAYLIST_CONTENT_TYPE, userAgent))) {
         return;
       }
 
-      this.context.reportSessionStop(cmafSessionId, finished ? "stopped by hub" : undefined);
+      if (!session.cancelled) {
+        this.context.reportSessionStop(cmafSessionId, finished ? "stopped by hub" : undefined);
+      }
       debug("session %s finished after %d segments", cmafSessionId, index);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       debug("session %s failed: %s", cmafSessionId, message);
-      this.context.reportError(cmafSessionId, CMAFError.CONNECTION_FAILED, message);
+      if (!session.cancelled) {
+        this.context.reportError(cmafSessionId, CMAFError.CONNECTION_FAILED, message);
+      }
     } finally {
       await clip.return?.(undefined).catch(() => undefined);
       client.close();
+      session.client = undefined;
     }
   }
 
-  private async putChecked(cmafSessionId: bigint, client: http2.ClientHttp2Session, path: string, body: Buffer, contentType: string,
+  private async putChecked(session: UploadSession, client: http2.ClientHttp2Session, path: string, body: Buffer, contentType: string,
     userAgent: string, headers: Record<string, string> = {}): Promise<boolean> {
+    if (session.cancelled) {
+      return false;
+    }
     const result = await put(client, path, body, contentType, { "user-agent": userAgent, ...headers });
+    if (session.cancelled) {
+      return false;
+    }
     if ((result.status >= 200 && result.status < 300) || result.status === 208) {
       return true;
     }
     const detail = `PUT ${path.slice(path.indexOf("session_"))} (${body.length} bytes) -> ${result.status} ${result.body}`.trim();
-    this.context.reportError(cmafSessionId, mapStatus(result.status), detail);
+    this.context.reportError(session.cmafSessionId, mapStatus(result.status), detail);
     return false;
   }
 }

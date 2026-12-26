@@ -62,7 +62,7 @@ import {
   WebRTCStreamingStatus,
   WebRTCUpdateSessionRequest,
 } from "../camera/SecureVideoTypes";
-import { CMAFIngest } from "../camera/CMAFIngest";
+import { CMAFIngest, sensorIndexForTime, stampSensorTime } from "../camera/CMAFIngest";
 import { createClientCSR, generateClientKey } from "../camera/SecureVideoCredentials";
 import { HDSSnapshotTransport } from "../camera/HDSSnapshotTransport";
 import { EventTriggerOption, RecordingManagement } from "../camera/RecordingManagement";
@@ -267,7 +267,17 @@ export interface CMAFSegment {
 /**
  * @group Camera Secure Video
  */
+export type SecureVideoSensorOptions = Pick<SecureVideoControllerOptions, "sensor" | "video" | "rtp" | "webrtc" | "snapshot"> & {
+  recording: { delegate: CameraRecordingDelegate };
+  ingest?: { delegate: CMAFRecordingDelegate };
+};
+
+/**
+ * @group Camera Secure Video
+ */
 export interface SecureVideoControllerOptions {
+  /** Additional lenses share the primary operating mode, motion, audio and recording configuration. */
+  additionalSensors?: SecureVideoSensorOptions[];
   sensor: {
     /** stable uuid string, must not change across restarts */
     uuid: string;
@@ -368,6 +378,7 @@ export interface SecureVideoControllerState {
   globalStreamingEnabled: boolean;
   webrtcStreamingEnabled: boolean;
   rtpStreamingEnabled: boolean;
+  sensorStreaming?: Record<string, { rtp: boolean, webrtc: boolean }>;
   motionEnabled: boolean;
   motionZonesActive: number;
   zones?: string;
@@ -436,15 +447,20 @@ export class SecureVideoController extends EventEmitter
   public microphoneService?: Microphone;
   public speakerService?: Speaker;
 
+  /** Per-lens streaming sessions. Only the primary controller is registered on the accessory. */
+  public readonly additionalSensors: readonly SecureVideoController[];
+  private primary?: SecureVideoController;
   private readonly options: SecureVideoControllerOptions;
   private stateChangeDelegate?: StateChangeDelegate;
   private motionServiceExternallySupplied = false;
   private dataStreamManagement?: DataStreamManagement;
   private snapshotTransport?: HDSSnapshotTransport;
+  private snapshotGeneration = 0;
   private cmafIngest?: CMAFIngest;
   private readonly externalCleanups: (() => void)[] = [];
 
   private readonly webrtcSessions = new Map<string, WebRTCSession>();
+  private readonly rtpSessions = new Set<string>();
   private readonly lastResponses = new Map<string, string>();
   private readonly readHandlers = new Set<string>();
 
@@ -463,6 +479,28 @@ export class SecureVideoController extends EventEmitter
   constructor(options: SecureVideoControllerOptions) {
     super();
     this.options = options;
+    const ids = new Set([options.sensor.uuid.toLowerCase()]);
+    this.additionalSensors = (options.additionalSensors ?? []).map(lens => {
+      const id = lens.sensor.uuid.toLowerCase();
+      if (ids.has(id)) {
+        throw new Error("Duplicate camera sensor UUID");
+      }
+      if (!!options.ingest !== !!lens.ingest) {
+        throw new Error("All camera sensors must use the same recording transport");
+      }
+      ids.add(id);
+      const child = new SecureVideoController({
+        ...lens,
+        audio: options.audio,
+        recording: { options: options.recording.options, delegate: lens.recording.delegate },
+      });
+      child.primary = this;
+      return child;
+    });
+  }
+
+  private get lenses(): SecureVideoController[] {
+    return [this, ...this.additionalSensors];
   }
 
   public controllerId(): ControllerIdentifier {
@@ -474,9 +512,18 @@ export class SecureVideoController extends EventEmitter
     return !!this.globalOperatingModeService?.getCharacteristic(Characteristic.HomeKitCameraActive).value;
   }
 
+  private get cameraAvailable(): boolean {
+    return this.homeKitCameraActive && (!this.globalOperatingModeService!.testCharacteristic(Characteristic.ManuallyDisabled)
+      || !this.globalOperatingModeService!.getCharacteristic(Characteristic.ManuallyDisabled).value);
+  }
+
+  private get captureAllowed(): boolean {
+    return this.cameraAvailable && !!this.recordingManagement?.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value;
+  }
+
   /** The recording management service, see {@link recordingManagement}. */
   public get recordingManagementService(): Service | undefined {
-    return this.recordingManagement?.recordingManagementService;
+    return this.recordingManagement?.recordingManagementService ?? this.primary?.recordingManagementService;
   }
 
   /** Whether recording is enabled by the user, mirrored from the {@link Characteristic.Active} of the recording management. */
@@ -507,14 +554,7 @@ export class SecureVideoController extends EventEmitter
    * not manually disabled). Pass a stream management service to additionally require its own streaming to be enabled.
    */
   public streamingAllowed(service?: Service): boolean {
-    if (!this.homeKitCameraActive) {
-      return false;
-    }
-    if (!this.globalOperatingModeService?.getCharacteristic(Characteristic.StreamingEnabled).value) {
-      return false;
-    }
-    if (this.globalOperatingModeService.testCharacteristic(Characteristic.ManuallyDisabled)
-      && this.globalOperatingModeService.getCharacteristic(Characteristic.ManuallyDisabled).value) {
+    if (!(this.primary ?? this).captureAllowed || !this.globalOperatingModeService!.getCharacteristic(Characteristic.StreamingEnabled).value) {
       return false;
     }
     return !service || !!service.getCharacteristic(Characteristic.StreamingEnabled).value;
@@ -584,27 +624,16 @@ export class SecureVideoController extends EventEmitter
   }
 
   public configureServices(): void {
-    const { sensor, video, audio } = this.options;
-    const sensorUUID = encodeSensorUUID(sensor.uuid).toString("base64");
-
-    const videoTiers = encodeSupportedVideoStreamTiers({
-      codec: video.codec,
-      payloadType: video.payloadType ?? 99,
-      tiers: video.tiers,
-    }).toString("base64");
-    const audioTiers = audio
-      ? encodeSupportedAudioStreamTiers({ codec: StreamTierAudioCodec.OPUS, payloadType: audio.payloadType ?? 110, tiers: [audio.tier] }).toString("base64")
-      : "";
-
+    const lenses = this.lenses;
     const capabilities = this.capabilitiesService!;
     capabilities.setCharacteristic(Characteristic.Version, CAMERA_CAPABILITIES_VERSION);
     this.registerRead(capabilities.getCharacteristic(Characteristic.CameraCapabilitiesConfiguration), () => encodeCameraCapabilities({
       version: 1,
-      sensors: [{
+      sensors: lenses.map(({ options: { sensor, video } }, index) => ({
         width: sensor.width,
         height: sensor.height,
         sensorUUID: sensor.uuid,
-        type: sensor.type ?? CameraSensorType.PRIMARY,
+        type: sensor.type ?? (index ? CameraSensorType.GENERIC : CameraSensorType.PRIMARY),
         intent: sensor.intent ?? CameraSensorIntent.MAIN,
         videoStreams: video.tiers.map(tier => ({
           identifier: uuid.generate(`${sensor.uuid}:tier:${tier.identifier}`),
@@ -615,19 +644,29 @@ export class SecureVideoController extends EventEmitter
           averageBitrate: tier.targetAverageBitrate,
           peakBitrate: tier.peakBitrate,
         })),
-      }],
+      })),
     }).toString("base64"));
 
     const operatingMode = this.globalOperatingModeService!;
+    const updateStatus = () => {
+      lenses.forEach(lens => lens.updateStatusActive());
+      this.recordingManagement?.setCameraActive(this.cameraAvailable);
+      if (!this.captureAllowed) {
+        this.snapshotGeneration++;
+        this.snapshotTransport?.closeAll();
+        lenses.forEach(lens => lens.cmafIngest?.destroy());
+      }
+    };
+    this.onExternalChange(this.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive), updateStatus);
     for (const characteristic of [Characteristic.HomeKitCameraActive, Characteristic.StreamingEnabled, Characteristic.CameraOperatingModeIndicator]) {
-      operatingMode.getCharacteristic(characteristic).on(CharacteristicEventTypes.CHANGE, () => {
-        this.updateStatusActive();
+      this.onExternalChange(operatingMode.getCharacteristic(characteristic), () => {
+        updateStatus();
         this.emit(SecureVideoControllerEvents.OPERATING_MODE_CHANGED);
         this.stateChangeDelegate?.();
       });
     }
     if (operatingMode.testCharacteristic(Characteristic.ManuallyDisabled)) {
-      operatingMode.getCharacteristic(Characteristic.ManuallyDisabled).on(CharacteristicEventTypes.CHANGE, () => this.updateStatusActive());
+      this.onExternalChange(operatingMode.getCharacteristic(Characteristic.ManuallyDisabled), updateStatus);
     }
 
     const zones = this.motionZonesService!;
@@ -644,13 +683,29 @@ export class SecureVideoController extends EventEmitter
       return undefined;
     });
 
+    this.configureRecording();
+    updateStatus();
+  }
+
+  private configureStreams(dataStreamService: Service): void {
+    const { sensor, video, audio } = this.options;
+    const sensorUUID = encodeSensorUUID(sensor.uuid).toString("base64");
+
+    const videoTiers = encodeSupportedVideoStreamTiers({
+      codec: video.codec,
+      payloadType: video.payloadType ?? 99,
+      tiers: video.tiers,
+    }).toString("base64");
+    const audioTiers = audio
+      ? encodeSupportedAudioStreamTiers({ codec: StreamTierAudioCodec.OPUS, payloadType: audio.payloadType ?? 110, tiers: [audio.tier] }).toString("base64")
+      : "";
+
     const rtp = this.multiTierStreamManagementService!;
     rtp.setCharacteristic(Characteristic.SensorUUID, sensorUUID);
     rtp.setCharacteristic(Characteristic.SupportedVideoStreamTiers, videoTiers);
     rtp.setCharacteristic(Characteristic.SupportedAudioStreamTiers, audioTiers);
     // SRTP_CRYPTO_SUITE: AES_CM_128_HMAC_SHA1_80
     rtp.setCharacteristic(Characteristic.SupportedRTPConfiguration, Buffer.from([0x02, 0x01, 0x00]).toString("base64"));
-    rtp.getCharacteristic(Characteristic.StreamingEnabled).on(CharacteristicEventTypes.CHANGE, () => this.updateStatusActive());
     this.handleTLVWrite(rtp.getCharacteristic(Characteristic.SetupEndpoints), (value, connection) => this.handleSetupEndpoints(value, connection));
     this.handleTLVWrite(rtp.getCharacteristic(Characteristic.RTPStreamingControl), value => this.handleRTPStreamingControl(value));
 
@@ -669,21 +724,53 @@ export class SecureVideoController extends EventEmitter
     this.handleTLVWrite(webrtc.getCharacteristic(Characteristic.WebRTCUpdateSession), value => this.handleUpdateSession(value));
     this.handleTLVWrite(webrtc.getCharacteristic(Characteristic.WebRTCStreamingControl), value => this.handleWebRTCStreamingControl(value));
 
-    const recordingManagement = this.recordingManagement!;
-    this.dataStreamManagement = recordingManagement.dataStreamManagement;
-    const dataStreamService = this.dataStreamManagement.getService();
     // A HomeKit HomeHub locates the stream management services through the recording data stream they link to.
     rtp.addLinkedService(dataStreamService);
     webrtc.addLinkedService(dataStreamService);
-    if (this.options.snapshot) {
+  }
+
+  private configureRecording(): void {
+    const recordingManagement = this.recordingManagement!;
+    this.dataStreamManagement = recordingManagement.dataStreamManagement;
+    const dataStreamService = this.dataStreamManagement.getService();
+    const lenses = this.lenses;
+    for (const lens of lenses) {
+      lens.configureStreams(dataStreamService);
+      for (const service of [lens.multiTierStreamManagementService!, lens.webrtcStreamManagementService!]) {
+        this.onExternalChange(service.getCharacteristic(Characteristic.StreamingEnabled), () => {
+          lens.updateStatusActive();
+          this.stateChangeDelegate?.();
+        });
+      }
+    }
+    if (lenses.some(lens => lens.options.snapshot)) {
       // iOS 27 fetches snapshots for the secure video services over HDS instead of the legacy image resource
-      this.snapshotTransport = new HDSSnapshotTransport(this.dataStreamManagement, this.options.snapshot, () => this.homeKitCameraActive);
+      const snapshots = new Map<string, SecureVideoSnapshotHandler>();
+      for (const { options } of lenses) {
+        if (options.snapshot) {
+          snapshots.set(options.sensor.uuid.toLowerCase(), options.snapshot);
+        }
+      }
+      this.snapshotTransport = new HDSSnapshotTransport(this.dataStreamManagement, this.options.snapshot,
+        reason => this.snapshotStatus(reason) === HAPStatus.SUCCESS, this.additionalSensors.length ? snapshots : undefined);
+      for (const characteristic of [Characteristic.EventSnapshotsActive, Characteristic.PeriodicSnapshotsActive]) {
+        this.onExternalChange(recordingManagement.operatingModeService.getCharacteristic(characteristic), change => {
+          if (!change.newValue) {
+            this.snapshotTransport?.closeAll(true);
+          }
+        });
+      }
     }
 
     const recording = recordingManagement.recordingManagementService;
     for (const characteristic of [Characteristic.Active, Characteristic.RecordingAudioActive]) {
       this.onExternalChange(recording.getCharacteristic(characteristic), () => {
-        this.options.ingest?.delegate.updateRecordingActive?.(this.recordingActive, this.recordingAudioActive);
+        for (const lens of lenses) {
+          if (!this.recordingActive) {
+            lens.cmafIngest?.destroy();
+          }
+          lens.options.ingest?.delegate.updateRecordingActive?.(this.recordingActive, this.recordingAudioActive);
+        }
         this.stateChangeDelegate?.();
       });
     }
@@ -705,12 +792,10 @@ export class SecureVideoController extends EventEmitter
         }
         const active = !!change.newValue;
         this.motionService!.updateCharacteristic(Characteristic.ContributingSensors,
-          encodeContributingSensors(active ? [this.options.sensor.uuid] : []).toString("base64"));
+          encodeContributingSensors(active ? lenses.map(lens => lens.options.sensor.uuid) : []).toString("base64"));
         this.pushEvent({ type: CameraBufferEventType.MOTION, active });
       });
     }
-
-    this.updateStatusActive();
   }
 
   private onExternalChange(characteristic: Characteristic, listener: (change: CharacteristicChange) => void): void {
@@ -724,31 +809,39 @@ export class SecureVideoController extends EventEmitter
     return this.cmafSessionNumber;
   }
 
-  private configureCMAFIngestServices(): void {
-    this.cmafIngest = new CMAFIngest(this.options.ingest!.delegate, {
-      sensorUUID: this.options.sensor.uuid,
-      media: this.ingestMediaDescription(),
+  private createIngest(lens: SecureVideoController): CMAFIngest {
+    return new CMAFIngest(lens.options.ingest!.delegate, {
+      sensorUUID: lens.options.sensor.uuid,
+      media: lens.ingestMediaDescription(),
       userAgent: this.options.ingest!.userAgent ?? "HKSV/3.0 HAP-NodeJS-2.2.3 (HAP-NodeJS; HAP-NodeJS; 2.2.3)",
       nextSessionId: () => this.nextCMAFSessionNumber(),
       credentials: () => this.ingestCredentials(),
       reportSessionStart: cmafSessionId => this.pushEvent({ type: CameraBufferEventType.CMAF_SESSION_START, cmafSessionId }),
       reportSessionStop: (cmafSessionId, detail) => {
         this.pushEvent({ type: CameraBufferEventType.CMAF_SESSION_STOP, cmafSessionId });
-        this.options.ingest?.delegate.handleUploadResult?.(cmafSessionId, undefined, detail);
+        lens.options.ingest?.delegate.handleUploadResult?.(cmafSessionId, undefined, detail);
       },
       reportError: (cmafSessionId, error, detail) => {
         this.pushEvent({ type: CameraBufferEventType.CMAF_ERROR, cmafSessionId, error });
-        this.options.ingest?.delegate.handleUploadResult?.(cmafSessionId, error, detail);
+        lens.options.ingest?.delegate.handleUploadResult?.(cmafSessionId, error, detail);
       },
     });
+  }
 
+  private configureCMAFIngestServices(): void {
+    const lenses = this.lenses;
+    for (const lens of lenses) {
+      if (lens.options.ingest) {
+        lens.cmafIngest = this.createIngest(lens);
+      }
+    }
     const buffer = this.bufferManagementService!;
     buffer.setCharacteristic(Characteristic.BufferEventSequenceNumber, Number(this.eventSequenceNumber & 0xffffffffn));
     this.handleTLVWrite(buffer.getCharacteristic(Characteristic.BufferUploadCommand), value => this.handleBufferUpload(value));
     this.handleTLVWrite(buffer.getCharacteristic(Characteristic.BufferActivityCommand), value => {
       const request = decodeBufferActivityCommand(value);
       debug("buffer activity %o", request);
-      this.options.ingest?.delegate.handleBufferActivity?.(request);
+      lenses[sensorIndexForTime(request.start, lenses.length)].options.ingest?.delegate.handleBufferActivity?.(request);
       return undefined;
     });
     this.handleTLVWrite(buffer.getCharacteristic(Characteristic.BufferEventCommand), value => this.handleBufferEventCommand(value));
@@ -756,7 +849,7 @@ export class SecureVideoController extends EventEmitter
       () => this.publishingPoint ? encodeCameraRecordingPublishingPoint(this.publishingPoint).toString("base64") : "");
     this.handleTLVWrite(buffer.getCharacteristic(Characteristic.CameraRecordingPublishingPoint), value => {
       this.publishingPoint = value.length ? decodeCameraRecordingPublishingPoint(value) : undefined;
-      this.options.ingest?.delegate.updatePublishingPoint?.(this.publishingPoint);
+      lenses.forEach(lens => lens.options.ingest?.delegate.updatePublishingPoint?.(this.publishingPoint));
       this.refreshClientCertificateNeedsUpdate();
       this.stateChangeDelegate?.();
       return undefined;
@@ -800,10 +893,24 @@ export class SecureVideoController extends EventEmitter
       this.clientCertificate = clientCertificate;
       this.ca = ca;
       this.refreshClientCertificateNeedsUpdate();
-      this.options.ingest?.delegate.updateClientCertificate?.(!!clientCertificate);
+      lenses.forEach(lens => lens.options.ingest?.delegate.updateClientCertificate?.(!!clientCertificate));
       this.stateChangeDelegate?.();
       return undefined;
     });
+  }
+
+  private snapshotStatus(reason?: ResourceRequestReason): HAPStatus {
+    const operatingMode = this.recordingManagement?.operatingModeService;
+    if (!this.captureAllowed || !operatingMode) {
+      return HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE;
+    }
+    const events = operatingMode.getCharacteristic(Characteristic.EventSnapshotsActive).value;
+    const periodic = operatingMode.getCharacteristic(Characteristic.PeriodicSnapshotsActive).value;
+    if (reason === ResourceRequestReason.EVENT || reason === ResourceRequestReason.PERIODIC) {
+      const enabled = reason === ResourceRequestReason.EVENT ? events : periodic;
+      return enabled ? HAPStatus.SUCCESS : HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE;
+    }
+    return events && periodic ? HAPStatus.SUCCESS : HAPStatus.INSUFFICIENT_PRIVILEGES;
   }
 
   /**
@@ -814,27 +921,11 @@ export class SecureVideoController extends EventEmitter
     if (!snapshot) {
       return Promise.reject(HAPStatus.RESOURCE_DOES_NOT_EXIST);
     }
-
-    const operatingMode = this.recordingManagement?.operatingModeService;
-    if (!this.homeKitCameraActive || !operatingMode?.getCharacteristic(Characteristic.HomeKitCameraActive).value) {
-      debug("[%s] rejecting snapshot as the HomeKit camera is disabled", accessoryName);
-      return Promise.reject(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE);
-    }
-    if (!operatingMode.getCharacteristic(Characteristic.EventSnapshotsActive).value) {
-      if (reason == null) {
-        return Promise.reject(HAPStatus.INSUFFICIENT_PRIVILEGES);
-      } else if (reason === ResourceRequestReason.EVENT) {
-        debug("[%s] rejecting snapshot as event snapshots are disabled", accessoryName);
-        return Promise.reject(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE);
-      }
-    }
-    if (!operatingMode.getCharacteristic(Characteristic.PeriodicSnapshotsActive).value) {
-      if (reason == null) {
-        return Promise.reject(HAPStatus.INSUFFICIENT_PRIVILEGES);
-      } else if (reason === ResourceRequestReason.PERIODIC) {
-        debug("[%s] rejecting snapshot as periodic snapshots are disabled", accessoryName);
-        return Promise.reject(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE);
-      }
+    const camera = this.primary ?? this;
+    const generation = camera.snapshotGeneration;
+    const status = camera.snapshotStatus(reason);
+    if (status !== HAPStatus.SUCCESS) {
+      return Promise.reject(status);
     }
 
     return new Promise((resolve, reject) => {
@@ -846,6 +937,10 @@ export class SecureVideoController extends EventEmitter
 
       snapshot({ height, width, reason }).then(buffer => {
         clearTimeout(timeout);
+        if (camera.snapshotGeneration !== generation || camera.snapshotStatus(reason) !== HAPStatus.SUCCESS) {
+          reject(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE);
+          return;
+        }
         resolve(buffer);
       }, error => {
         clearTimeout(timeout);
@@ -859,8 +954,9 @@ export class SecureVideoController extends EventEmitter
     this.handleFactoryReset();
     this.snapshotTransport?.destroy();
     this.snapshotTransport = undefined;
-    this.cmafIngest?.destroy();
-    this.cmafIngest = undefined;
+    for (const lens of this.lenses) {
+      lens.cmafIngest = undefined;
+    }
     this.recordingManagement?.destroy();
     this.recordingManagement = undefined;
     for (const cleanup of this.externalCleanups) {
@@ -871,9 +967,13 @@ export class SecureVideoController extends EventEmitter
   }
 
   public handleFactoryReset(): void {
-    for (const sessionIdentifier of [...this.webrtcSessions.keys()]) {
-      this.endWebRTCSession(sessionIdentifier).catch(error => debug("failed to end session %s: %s", sessionIdentifier, error));
+    for (const lens of this.additionalSensors) {
+      lens.handleFactoryReset();
     }
+    this.stopLiveStreams();
+    this.snapshotGeneration++;
+    this.snapshotTransport?.closeAll();
+    this.cmafIngest?.destroy();
     this.recordingManagement?.handleFactoryReset();
     this.events = [];
     this.eventSequenceNumber = 0n;
@@ -896,6 +996,10 @@ export class SecureVideoController extends EventEmitter
       globalStreamingEnabled: !!operatingMode?.getCharacteristic(Characteristic.StreamingEnabled).value,
       webrtcStreamingEnabled: !!this.webrtcStreamManagementService?.getCharacteristic(Characteristic.StreamingEnabled).value,
       rtpStreamingEnabled: !!this.multiTierStreamManagementService?.getCharacteristic(Characteristic.StreamingEnabled).value,
+      sensorStreaming: this.additionalSensors.length ? Object.fromEntries(this.additionalSensors.map(lens => [lens.options.sensor.uuid.toLowerCase(), {
+        rtp: !!lens.multiTierStreamManagementService?.getCharacteristic(Characteristic.StreamingEnabled).value,
+        webrtc: !!lens.webrtcStreamManagementService?.getCharacteristic(Characteristic.StreamingEnabled).value,
+      }])) : undefined,
       motionEnabled: !!this.motionService?.getCharacteristic(Characteristic.MotionEnabled).value,
       motionZonesActive: Number(this.motionZonesService?.getCharacteristic(Characteristic.Active).value ?? 0),
       zones: this.zones ? encodeCameraZones(this.zones).toString("base64") : undefined,
@@ -918,6 +1022,11 @@ export class SecureVideoController extends EventEmitter
     operatingMode?.updateCharacteristic(Characteristic.StreamingEnabled, serialized.globalStreamingEnabled);
     this.webrtcStreamManagementService?.updateCharacteristic(Characteristic.StreamingEnabled, serialized.webrtcStreamingEnabled);
     this.multiTierStreamManagementService?.updateCharacteristic(Characteristic.StreamingEnabled, serialized.rtpStreamingEnabled);
+    for (const lens of this.additionalSensors) {
+      const state = serialized.sensorStreaming?.[lens.options.sensor.uuid.toLowerCase()];
+      lens.multiTierStreamManagementService?.updateCharacteristic(Characteristic.StreamingEnabled, state?.rtp ?? serialized.rtpStreamingEnabled);
+      lens.webrtcStreamManagementService?.updateCharacteristic(Characteristic.StreamingEnabled, state?.webrtc ?? serialized.webrtcStreamingEnabled);
+    }
     this.motionService?.updateCharacteristic(Characteristic.MotionEnabled, serialized.motionEnabled);
     this.motionZonesService?.updateCharacteristic(Characteristic.Active, serialized.motionZonesActive);
     if (serialized.recordingManagement) {
@@ -941,7 +1050,7 @@ export class SecureVideoController extends EventEmitter
 
     this.bufferManagementService?.updateCharacteristic(Characteristic.BufferEventSequenceNumber, Number(this.eventSequenceNumber & 0xffffffffn));
     this.refreshClientCertificateNeedsUpdate();
-    this.updateStatusActive();
+    this.lenses.forEach(lens => lens.updateStatusActive());
   }
 
   public setupStateChangeDelegate(delegate?: StateChangeDelegate): void {
@@ -971,26 +1080,40 @@ export class SecureVideoController extends EventEmitter
       return service;
     });
     this.motionZonesService = ensure("motionZones", () => new Service.CameraMotionZones("", ""));
-    this.multiTierStreamManagementService = ensure("multiTierStreamManagement", () => {
-      const service = new Service.CameraMultiTierRTPStreamManagement("", "");
-      service.setCharacteristic(Characteristic.StreamingEnabled, true);
-      return service;
-    });
-    this.webrtcStreamManagementService = ensure("webrtcStreamManagement", () => {
-      const service = new Service.CameraWebRTCStreamManagement("", "");
-      service.setCharacteristic(Characteristic.StreamingEnabled, true);
-      return service;
-    });
+    const streamKeys = new Set<string>();
+    for (const lens of this.lenses) {
+      const subtype = lens === this ? "" : lens.options.sensor.uuid.toLowerCase();
+      const suffix = subtype ? `:${subtype}` : "";
+      const rtp = `multiTierStreamManagement${suffix}`;
+      const webrtc = `webrtcStreamManagement${suffix}`;
+      streamKeys.add(rtp);
+      streamKeys.add(webrtc);
+      lens.globalOperatingModeService = this.globalOperatingModeService;
+      lens.multiTierStreamManagementService = ensure(rtp, () =>
+        new Service.CameraMultiTierRTPStreamManagement("", subtype).setCharacteristic(Characteristic.StreamingEnabled, true));
+      lens.webrtcStreamManagementService = ensure(webrtc, () =>
+        new Service.CameraWebRTCStreamManagement("", subtype).setCharacteristic(Characteristic.StreamingEnabled, true));
+    }
+    for (const key of Object.keys(serviceMap)) {
+      if (/^(multiTier|webrtc)StreamManagement:/.test(key) && !streamKeys.has(key)) {
+        delete serviceMap[key];
+        updated = true;
+      }
+    }
     const { recording } = this.options;
     const eventTriggers = new Set<EventTriggerOption>([EventTriggerOption.MOTION, ...(recording.options.overrideEventTriggerOptions ?? [])]);
-    if (serviceMap.recordingManagement && serviceMap.cameraOperatingMode && serviceMap.dataStreamTransportManagement) {
-      this.recordingManagement = new RecordingManagement(recording.options, recording.delegate, eventTriggers, {
+    const services = serviceMap.recordingManagement && serviceMap.cameraOperatingMode && serviceMap.dataStreamTransportManagement
+      ? {
         recordingManagement: serviceMap.recordingManagement,
         operatingMode: serviceMap.cameraOperatingMode,
         dataStreamManagement: new DataStreamManagement(serviceMap.dataStreamTransportManagement),
-      }, true);
-    } else {
-      this.recordingManagement = new RecordingManagement(recording.options, recording.delegate, eventTriggers, undefined, true);
+      } : undefined;
+    const ids = this.lenses.map(lens => lens.options.sensor.uuid.toLowerCase());
+    this.recordingManagement = new RecordingManagement(recording.options, recording.delegate, eventTriggers, services, true, ids.length > 1 ? {
+      delegates: new Map(this.lenses.map((lens, i) => [ids[i], lens.options.recording.delegate])),
+      transform: (id, packet) => ({ ...packet, data: stampSensorTime(packet.data, ids.indexOf(id), ids.length) }),
+    } : undefined);
+    if (!services) {
       serviceMap.recordingManagement = this.recordingManagement.recordingManagementService;
       serviceMap.cameraOperatingMode = this.recordingManagement.operatingModeService;
       serviceMap.dataStreamTransportManagement = this.recordingManagement.dataStreamManagement.getService();
@@ -1061,7 +1184,27 @@ export class SecureVideoController extends EventEmitter
 
   private updateStatusActive(): void {
     const rtp = this.multiTierStreamManagementService;
-    rtp?.updateCharacteristic(Characteristic.StatusActive, this.streamingAllowed(rtp));
+    const enabled = this.streamingAllowed(rtp);
+    rtp?.updateCharacteristic(Characteristic.StatusActive, enabled);
+    this.stopLiveStreams(!enabled, !this.streamingAllowed(this.webrtcStreamManagementService));
+  }
+
+  private stopLiveStreams(rtp = true, webrtc = true): void {
+    if (rtp) {
+      for (const id of this.rtpSessions) {
+        this.stopRTPStream(id).catch(error => debug("failed to stop RTP %s: %s", id, error));
+      }
+    }
+    if (webrtc) {
+      for (const id of this.webrtcSessions.keys()) {
+        this.endWebRTCSession(id).catch(error => debug("failed to end session %s: %s", id, error));
+      }
+    }
+  }
+
+  private async stopRTPStream(id: string): Promise<void> {
+    this.rtpSessions.delete(id);
+    await this.options.rtp.delegate.stopStream(id);
   }
 
   private updateWebRTCSessionCount(): void {
@@ -1100,10 +1243,16 @@ export class SecureVideoController extends EventEmitter
     const request = decodeBufferUploadCommand(value);
     debug("buffer upload command %o", request);
 
+    // A single unprovisioned camera still answers with a clip ID and reports INVALID_STATE without uploading.
+    if (!this.captureAllowed || (!this.recordingActive && (this.additionalSensors.length || this.publishingPoint))) {
+      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE);
+    }
     if (!this.cmafIngest) {
       throw new HapStatusError(HAPStatus.RESOURCE_DOES_NOT_EXIST);
     }
-    return encodeBufferUploadCommandResponse(this.cmafIngest.handleUploadCommand(request));
+    return encodeBufferUploadCommandResponse(this.additionalSensors.length
+      ? CMAFIngest.routeUploadCommand(this.lenses.map(lens => lens.cmafIngest), request)
+      : this.cmafIngest.handleUploadCommand(request));
   }
 
   private async handleSetupEndpoints(value: Buffer, connection?: HAPConnection): Promise<Buffer> {
@@ -1111,7 +1260,7 @@ export class SecureVideoController extends EventEmitter
     debug("setup endpoints %o", request);
 
     const delegate = this.options.rtp.delegate;
-    if (!connection) {
+    if (!connection || !this.streamingAllowed(this.multiTierStreamManagementService)) {
       return encodeRTPSetupEndpointsResponse(setupEndpointsError(request.sessionIdentifier));
     }
 
@@ -1160,6 +1309,7 @@ export class SecureVideoController extends EventEmitter
         if (!this.streamingAllowed(this.multiTierStreamManagementService)) {
           return encodeSessionStatus(request.sessionIdentifier, RTPStreamingStatus.ERROR);
         }
+        this.rtpSessions.add(request.sessionIdentifier);
         await delegate.startStream({
           sessionIdentifier: request.sessionIdentifier,
           videoTier: request.videoTier ?? 0,
@@ -1167,11 +1317,16 @@ export class SecureVideoController extends EventEmitter
           audioTier: request.audioTier,
           audioSSRC: request.audioSSRC,
         });
+        if (!this.rtpSessions.has(request.sessionIdentifier)) {
+          await delegate.stopStream(request.sessionIdentifier);
+          return encodeSessionStatus(request.sessionIdentifier, RTPStreamingStatus.ERROR);
+        }
       } else {
-        await delegate.stopStream(request.sessionIdentifier);
+        await this.stopRTPStream(request.sessionIdentifier);
       }
       return encodeSessionStatus(request.sessionIdentifier, RTPStreamingStatus.SUCCESS);
     } catch (error) {
+      this.rtpSessions.delete(request.sessionIdentifier);
       debug("rtp streaming control failed: %s", error);
       return encodeSessionStatus(request.sessionIdentifier, RTPStreamingStatus.ERROR);
     }
@@ -1196,6 +1351,9 @@ export class SecureVideoController extends EventEmitter
 
     try {
       const offer = await delegate.handleSolicitOffer({ sessionIdentifier, options });
+      if (!this.webrtcSessions.has(sessionIdentifier)) {
+        return encodeWebRTCSolicitOfferResponse({ status: WebRTCSolicitOfferStatus.ERROR });
+      }
       return encodeWebRTCSolicitOfferResponse({
         sessionIdentifier,
         sdpOffer: offer.sdpOffer,
@@ -1214,12 +1372,15 @@ export class SecureVideoController extends EventEmitter
   private async handleProvideAnswer(value: Buffer): Promise<Buffer> {
     const request = decodeWebRTCProvideAnswer(value);
     const session = this.webrtcSessions.get(request.sessionIdentifier);
-    if (!session) {
+    if (!session || !this.streamingAllowed(this.webrtcStreamManagementService)) {
       return encodeSessionStatus(request.sessionIdentifier, WebRTCStreamingStatus.UNKNOWN_SESSION_IDENTIFIER);
     }
 
     try {
       await this.options.webrtc.delegate.handleProvideAnswer(request);
+      if (!this.webrtcSessions.has(request.sessionIdentifier)) {
+        return encodeSessionStatus(request.sessionIdentifier, WebRTCStreamingStatus.UNKNOWN_SESSION_IDENTIFIER);
+      }
       session.answered = true;
       return encodeSessionStatus(request.sessionIdentifier, WebRTCStreamingStatus.SUCCESS);
     } catch (error) {

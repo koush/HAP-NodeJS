@@ -91,7 +91,7 @@ export const enum DataFormatTags {
 
   INTEGER_MINUS_ONE = 0x07,
   INTEGER_RANGE_START_0 = 0x08,
-  INTEGER_RANGE_STOP_39 = 0x2E,
+  INTEGER_RANGE_STOP_39 = 0x2F,
   INT8 = 0x30,
   INT16LE = 0x31,
   INT32LE = 0x32,
@@ -181,7 +181,7 @@ export class DataStreamParser {
       return buffer.readUTF8_NULL_terminated();
     } else if (tag >= DataFormatTags.DATA_LENGTH_START && tag <= DataFormatTags.DATA_LENGTH_STOP) {
       const length = tag - DataFormatTags.DATA_LENGTH_START;
-      buffer.readData(length);
+      return buffer.readData(length);
     } else if (tag === DataFormatTags.DATA_LENGTH8) {
       return buffer.readData_Length8();
     } else if (tag === DataFormatTags.DATA_LENGTH16LE) {
@@ -396,7 +396,8 @@ export class DataStreamReader {
   }
 
   readIntRange(tag: number): number {
-    return this.trackData(tag - DataFormatTags.INTEGER_RANGE_START_0); // integer values from 0-39
+    // Like writeNumber, skip the reference table for tag-only integers. A small streamId can precede a repeated "reason" key.
+    return tag - DataFormatTags.INTEGER_RANGE_START_0;
   }
 
   readInt8(): number {
