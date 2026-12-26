@@ -8,15 +8,12 @@ import {
   DataStreamConnection,
   DataStreamConnectionEvent,
   DataStreamManagement,
-  DataStreamProtocolHandler,
-  EventHandler,
   HDSConnectionError,
   HDSConnectionErrorType,
   HDSProtocolError,
   HDSProtocolSpecificErrorReason,
   HDSStatus,
   Protocols,
-  RequestHandler,
   Topics,
 } from "../datastream";
 import { CameraOperatingMode, CameraRecordingManagement } from "../definitions";
@@ -24,6 +21,7 @@ import { HAPStatus } from "../HAPServer";
 import { Service } from "../Service";
 import { HapStatusError } from "../util/hapStatusError";
 import * as tlv from "../util/tlv";
+import { cameraSensorId, cameraStreamIds, matchesCameraStream } from "./HDSSnapshotTransport";
 import { H264CodecParameters, H264Level, H264Profile, Resolution } from "./RTPStreamManagement";
 
 const debug = createDebug("HAP-NodeJS:Camera:RecordingManagement");
@@ -410,11 +408,10 @@ export class RecordingManagement {
   readonly operatingModeService: CameraOperatingMode;
   readonly dataStreamManagement: DataStreamManagement;
 
-  /**
-   * The currently active recording stream.
-   * Any camera only supports one stream at a time.
-   */
-  private recordingStream?: CameraRecordingStream;
+  // Each sensor can record once at a time. Older cameras have only the unnamed sensor.
+  private readonly recordingStreams = new Map<string, CameraRecordingStream>();
+  private cameraActive = true;
+  private readonly sensorDelegates: ReadonlyMap<string, CameraRecordingDelegate>;
   private selectedConfiguration?: {
     /**
      * The parsed configuration structure.
@@ -445,9 +442,14 @@ export class RecordingManagement {
     eventTriggerOptions: Set<EventTriggerOption>,
     services?: RecordingManagementServices,
     slim = false,
+    private readonly sensors?: {
+      delegates: ReadonlyMap<string, CameraRecordingDelegate>,
+      transform: (sensorUUID: string, packet: RecordingPacket) => RecordingPacket,
+    },
   ) {
     this.options = options;
     this.delegate = delegate;
+    this.sensorDelegates = sensors?.delegates.size ? sensors.delegates : new Map([["", delegate]]);
     this.slim = slim;
 
     const recordingServices = services || this.constructService();
@@ -465,10 +467,41 @@ export class RecordingManagement {
     this.supportedAudioRecordingConfiguration = this._supportedAudioStreamConfiguration(options.audio);
 
     this.setupServiceHandlers();
-    if (this.slim)
-      this.delegate.updateRecordingConfiguration(this.defaultRecordingConfiguration());
+    if (this.slim) {
+      this.updateConfiguration(this.defaultRecordingConfiguration());
+    }
 
     hksvDebug("RecordingManagement created (eventTriggers=0x%s)", this.eventTriggerOptions.toString(16));
+  }
+
+  private updateConfiguration(configuration?: CameraRecordingConfiguration): void {
+    for (const delegate of this.sensorDelegates.values()) {
+      delegate.updateRecordingConfiguration(configuration);
+    }
+  }
+
+  private updateActive(active: boolean): void {
+    this.recordingActive = active;
+    if (!active) {
+      this.closeRecordings();
+    }
+    for (const delegate of this.sensorDelegates.values()) {
+      delegate.updateRecordingActive(active);
+    }
+  }
+
+  /** @internal The shared global operating mode can disable every lens at once. */
+  public setCameraActive(active: boolean): void {
+    this.cameraActive = active;
+    if (!active) {
+      this.closeRecordings();
+    }
+  }
+
+  private closeRecordings(): void {
+    for (const stream of this.recordingStreams.values()) {
+      stream.close(HDSProtocolSpecificErrorReason.NOT_ALLOWED);
+    }
   }
 
   private constructService(): RecordingManagementServices {
@@ -499,11 +532,11 @@ export class RecordingManagement {
         Characteristic.SupportedCameraRecordingConfiguration,
         Characteristic.SupportedVideoRecordingConfiguration,
       ]) {
-        if (this.recordingManagementService.testCharacteristic(characteristic))
+        if (this.recordingManagementService.testCharacteristic(characteristic)) {
           this.recordingManagementService.removeCharacteristic(this.recordingManagementService.getCharacteristic(characteristic));
+        }
       }
-    }
-    else {
+    } else {
       this.recordingManagementService.setCharacteristic(Characteristic.SupportedCameraRecordingConfiguration, this.supportedCameraRecordingConfiguration);
       this.recordingManagementService.setCharacteristic(Characteristic.SupportedVideoRecordingConfiguration, this.supportedVideoRecordingConfiguration);
       this.recordingManagementService.setCharacteristic(Characteristic.SupportedAudioRecordingConfiguration, this.supportedAudioRecordingConfiguration);
@@ -520,9 +553,8 @@ export class RecordingManagement {
           return; // skip delegate call if state didn't change!
         }
 
-        this.recordingActive = !!value;
-        hksvDebug("Active onSet: recordingActive -> %s", this.recordingActive);
-        this.delegate.updateRecordingActive(this.recordingActive);
+        hksvDebug("Active onSet: recordingActive -> %s", !!value);
+        this.updateActive(!!value);
       })
       .on(CharacteristicEventTypes.CHANGE, () => this.stateChangeDelegate?.())
       .setProps({ adminOnlyAccess: [Access.WRITE] });
@@ -536,8 +568,8 @@ export class RecordingManagement {
           service.setCharacteristic(Characteristic.StatusActive, !!change.newValue);
         }
 
-        if (!change.newValue && this.recordingStream) {
-          this.recordingStream.close(HDSProtocolSpecificErrorReason.NOT_ALLOWED);
+        if (!change.newValue) {
+          this.closeRecordings();
         }
 
         this.stateChangeDelegate?.();
@@ -552,8 +584,19 @@ export class RecordingManagement {
       .on(CharacteristicEventTypes.CHANGE, () => this.stateChangeDelegate?.())
       .setProps({ adminOnlyAccess: [Access.WRITE] });
 
+    // Installing a connection-wide protocol handler for one recording would swallow subsequent OPENs.
     this.dataStreamManagement
-      .onRequestMessage(Protocols.DATA_SEND, Topics.OPEN, this.handleDataSendOpen.bind(this));
+      .onRequestMessage(Protocols.DATA_SEND, Topics.OPEN, this.handleDataSendOpen.bind(this))
+      .onEventMessage(Protocols.DATA_SEND, Topics.ACK, (connection, message) => {
+        this.findStream(connection, message.streamId)?.handleDataSendAck(message);
+      })
+      .onEventMessage(Protocols.DATA_SEND, Topics.CLOSE, (connection, message) => {
+        this.findStream(connection, message.streamId)?.handleDataSendClose(message);
+      });
+  }
+
+  private findStream(connection: DataStreamConnection, streamId?: number): CameraRecordingStream | undefined {
+    return [...this.recordingStreams.values()].find(stream => matchesCameraStream(stream, connection, streamId));
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -570,8 +613,8 @@ export class RecordingManagement {
       return;
     }
 
-    if (target !== "controller") {
-      debug("[HDS %s] Received data send with unexpected target: %s. Rejecting...", connection.remoteAddress, target);
+    if (target !== "controller" || !Number.isSafeInteger(streamId) || streamId < 0) {
+      debug("[HDS %s] Rejecting invalid data send target %s or stream ID %s", connection.remoteAddress, target, streamId);
       connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
         status: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
       });
@@ -586,7 +629,7 @@ export class RecordingManagement {
       return;
     }
 
-    if (!this.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value) {
+    if (!this.cameraActive || !this.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value) {
       hksvDebug("[HDS %s] rejecting DATA_SEND OPEN: HomeKitCameraActive=false", connection.remoteAddress);
       connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
         status: HDSProtocolSpecificErrorReason.NOT_ALLOWED,
@@ -594,10 +637,11 @@ export class RecordingManagement {
       return;
     }
 
-    if (this.recordingStream) {
-      debug("[HDS %s] Rejecting DATA_SEND OPEN as another stream (%s) is already recording with streamId %d!",
-        connection.remoteAddress, this.recordingStream.connection.remoteAddress, this.recordingStream.streamId);
-      // there is already a recording stream running.
+    const named = cameraSensorId(message.metadata?.sensorUUID);
+    const sensor = named && this.sensorDelegates.has(named) ? named : this.sensorDelegates.keys().next().value!;
+    const ids = cameraStreamIds(connection);
+    if (this.recordingStreams.has(sensor) || ids.has(streamId)) {
+      debug("[HDS %s] Camera sensor or stream ID %d is already in use", connection.remoteAddress, streamId);
       connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
         status: HDSProtocolSpecificErrorReason.BUSY,
       });
@@ -614,14 +658,17 @@ export class RecordingManagement {
 
     debug("[HDS %s] HDS DATA_SEND Open with reason '%s'.", connection.remoteAddress, reason);
 
+    const transform = this.sensors?.transform.bind(undefined, sensor);
     // eslint-disable-next-line @typescript-eslint/no-use-before-define
-    this.recordingStream = new CameraRecordingStream(connection, this.delegate, id, streamId);
-    this.recordingStream.on(CameraRecordingStreamEvents.CLOSED, () => {
-      debug("[HDS %s] Removing active recoding session from recording management!", connection.remoteAddress);
-      this.recordingStream = undefined;
+    const stream = new CameraRecordingStream(connection, this.sensorDelegates.get(sensor)!, id, streamId, transform);
+    ids.add(streamId);
+    this.recordingStreams.set(sensor, stream);
+    stream.on(CameraRecordingStreamEvents.CLOSED, () => {
+      ids.delete(streamId);
+      this.recordingStreams.delete(sensor);
     });
 
-    this.recordingStream.startStreaming();
+    stream.startStreaming();
   }
 
   private handleSelectedCameraRecordingConfigurationRead(): string {
@@ -649,7 +696,7 @@ export class RecordingManagement {
     };
 
     if (changed) {
-      this.delegate.updateRecordingConfiguration(this.selectedConfiguration.parsed);
+      this.updateConfiguration(this.selectedConfiguration.parsed);
 
       // notify controller storage about updated values!
       this.stateChangeDelegate?.();
@@ -740,8 +787,9 @@ export class RecordingManagement {
     const eventTriggerTypes: EventTriggerOption[] = [];
     for (let bit = 0; bit < 32; bit++) {
       const value = 1 << bit;
-      if (this.eventTriggerOptions & value)
+      if (this.eventTriggerOptions & value) {
         eventTriggerTypes.push(value);
+      }
     }
     return {
       prebufferLength: this.options.prebufferLength,
@@ -943,17 +991,15 @@ export class RecordingManagement {
 
     try {
       if (this.slim) {
-        this.delegate.updateRecordingConfiguration(this.defaultRecordingConfiguration());
-      }
-      else if (this.selectedConfiguration) {
+        this.updateConfiguration(this.defaultRecordingConfiguration());
+      } else if (this.selectedConfiguration) {
         hksvDebug("deserialize: replaying updateRecordingConfiguration to delegate");
-        this.delegate.updateRecordingConfiguration(this.selectedConfiguration.parsed);
-      }
-      else {
+        this.updateConfiguration(this.selectedConfiguration.parsed);
+      } else {
         hksvDebug("deserialize: no selectedConfiguration to restore");
       }
       if (serialized.recordingActive) {
-        this.delegate.updateRecordingActive(serialized.recordingActive);
+        this.updateActive(serialized.recordingActive);
       }
     } catch (error) {
       console.error("Failed to properly initialize CameraRecordingDelegate from persistent storage: " + error.stack);
@@ -972,6 +1018,7 @@ export class RecordingManagement {
   }
 
   destroy(): void {
+    this.closeRecordings();
     this.dataStreamManagement.destroy();
   }
 
@@ -991,8 +1038,8 @@ export class RecordingManagement {
 
     try {
       // notifying the delegate about the updated state
-      this.delegate.updateRecordingActive(false);
-      this.delegate.updateRecordingConfiguration(this.slim ? this.defaultRecordingConfiguration() : undefined);
+      this.updateActive(false);
+      this.updateConfiguration(this.slim ? this.defaultRecordingConfiguration() : undefined);
     } catch (error) {
       console.error("CameraRecordingDelegate failed to update state after handleFactoryReset: " + error.stack);
     }
@@ -1021,24 +1068,18 @@ declare interface CameraRecordingStream {
 
 /**
  * A `CameraRecordingStream` represents an ongoing stream request for a HomeKit Secure Video recording.
- * A single camera can only support one ongoing recording at a time.
+ * Each video sensor can support one ongoing recording at a time.
  *
  * @group Camera
  */
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
-class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHandler {
+class CameraRecordingStream extends EventEmitter {
   readonly connection: DataStreamConnection;
   readonly delegate: CameraRecordingDelegate;
   readonly hdsRequestId: number;
   readonly streamId: number;
   private abortController?: AbortController;
   private closed = false;
-
-  eventHandler?: Record<string, EventHandler> = {
-    [Topics.CLOSE]: this.handleDataSendClose.bind(this),
-    [Topics.ACK]: this.handleDataSendAck.bind(this),
-  };
-  requestHandler?: Record<string, RequestHandler> = undefined;
 
   private readonly closeListener: () => void;
 
@@ -1055,7 +1096,10 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
    */
   private closingTimeout?: NodeJS.Timeout;
 
-  constructor(connection: DataStreamConnection, delegate: CameraRecordingDelegate, requestId: number, streamId: number) {
+  constructor(
+    connection: DataStreamConnection, delegate: CameraRecordingDelegate, requestId: number, streamId: number,
+    private readonly transform?: (packet: RecordingPacket) => RecordingPacket,
+  ) {
     super();
     this.connection = connection;
     this.delegate = delegate;
@@ -1063,7 +1107,6 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
     this.streamId = streamId;
 
     this.connection.on(DataStreamConnectionEvent.CLOSED, this.closeListener = this.handleDataStreamConnectionClosed.bind(this));
-    this.connection.addProtocolHandler(Protocols.DATA_SEND, this);
   }
 
   startStreaming() {
@@ -1073,9 +1116,14 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
 
   private async _startStreaming() {
     debug("[HDS %s] Sending DATA_SEND OPEN response for streamId %d", this.connection.remoteAddress, this.streamId);
-    this.connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, this.hdsRequestId, HDSStatus.SUCCESS, {
-      status: HDSStatus.SUCCESS,
-    });
+    try {
+      this.connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, this.hdsRequestId, HDSStatus.SUCCESS, {
+        status: HDSStatus.SUCCESS,
+      });
+    } catch {
+      this.handleClosed(() => undefined);
+      return;
+    }
 
     // 256 KiB (1KiB to 900 KiB)
     const maxChunk = 0x40000;
@@ -1091,7 +1139,7 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
       this.abortController = new AbortController();
       this.generator = this.delegate.handleRecordingStreamRequest(this.streamId, this.abortController.signal);
 
-      for await (const packet of this.generator) {
+      for await (const input of this.generator) {
         if (this.closed) {
           debug("[HDS %s] Delegate yielded fragment after stream %d was already closed.", this.connection.remoteAddress, this.streamId);
           break;
@@ -1102,6 +1150,7 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
           break;
         }
 
+        const packet = this.transform ? this.transform(input) : input;
         const fragment = packet.data;
 
         let offset = 0;
@@ -1193,8 +1242,8 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private handleDataSendAck(message: Record<any, any>) {
-    const streamId: string = message.streamId;
+  handleDataSendAck(message: Record<any, any>) {
+    const streamId: number = this.streamId;
     const endOfStream: boolean = message.endOfStream;
 
     // The HomeKit Controller will send a DATA_SEND ACK if we set the `endOfStream` flag in the last packet
@@ -1207,14 +1256,10 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private handleDataSendClose(message: Record<any, any>) {
+  handleDataSendClose(message: Record<any, any>) {
     // see https://github.com/Supereg/secure-video-specification#43-close
-    const streamId: number = message.streamId;
+    const streamId = this.streamId;
     const reason: HDSProtocolSpecificErrorReason = message.reason;
-
-    if (streamId !== this.streamId) {
-      return;
-    }
 
     debug("[HDS %s] Received DATA_SEND CLOSE for streamId %d with reason %s",
       // @ts-expect-error: forceConsistentCasingInFileNames compiler option
@@ -1245,7 +1290,6 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
       this.closingTimeout = undefined;
     }
 
-    this.connection.removeProtocolHandler(Protocols.DATA_SEND, this);
     this.connection.removeListener(DataStreamConnectionEvent.CLOSED, this.closeListener);
 
     if (this.generator) {

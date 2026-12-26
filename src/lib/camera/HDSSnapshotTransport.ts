@@ -10,6 +10,7 @@ import {
   Protocols,
   Topics,
 } from "../datastream";
+import * as uuid from "../util/uuid";
 
 import type { SnapshotRequest } from "./RTPStreamManagement";
 
@@ -18,9 +19,34 @@ const debug = createDebug("HAP-NodeJS:SecureVideo:Snapshot");
 const CHUNK_SIZE = 0x40000;
 const TIMEOUT_MS = 25000;
 
+// Recordings and snapshots share a dataSend stream ID namespace on each HDS connection.
+const streamIds = new WeakMap<DataStreamConnection, Set<number>>();
+
+/** @internal */
+export function cameraStreamIds(connection: DataStreamConnection): Set<number> {
+  let ids = streamIds.get(connection);
+  if (!ids) {
+    ids = new Set();
+    streamIds.set(connection, ids);
+  }
+  return ids;
+}
+
+/** @internal Only an unambiguous event can omit its stream ID. */
+export function matchesCameraStream(
+  stream: { connection: DataStreamConnection, streamId: number }, connection: DataStreamConnection, streamId?: number,
+): boolean {
+  return stream.connection === connection && (streamId === undefined ? cameraStreamIds(connection).size === 1 : streamId === stream.streamId);
+}
+
+/** @internal HDS names a sensor using 16 bytes of OPACK data. */
+export function cameraSensorId(value: unknown): string | undefined {
+  return Buffer.isBuffer(value) && value.length === 16 ? uuid.unparse(value) : undefined;
+}
+
 /**
  * Produces a JPEG snapshot for the secure video camera. The HAP image resource request passes the requested
- * size and reason, the HDS `ipcamera.snapshot` relay carries no such information and calls without a request.
+ * size and reason. The HDS `ipcamera.snapshot` relay selects the sensor's handler and calls without a request.
  *
  * @group Camera Secure Video
  */
@@ -43,12 +69,13 @@ interface SnapshotTransfer {
  */
 export class HDSSnapshotTransport {
   private readonly transfers = new Set<SnapshotTransfer>();
-  private captureInFlight?: Promise<Buffer>;
+  private readonly captures = new Map<SecureVideoSnapshotHandler, Promise<Buffer>>();
 
   constructor(
     private readonly dataStreamManagement: DataStreamManagement,
     private readonly snapshot: SecureVideoSnapshotHandler,
     private readonly isActive: () => boolean,
+    private readonly sensors?: ReadonlyMap<string, SecureVideoSnapshotHandler>,
   ) {
     dataStreamManagement.onRequestMessage(Protocols.DATA_SEND, Topics.OPEN, this.onOpen);
     dataStreamManagement.onEventMessage(Protocols.DATA_SEND, Topics.ACK, this.onAck);
@@ -90,7 +117,7 @@ export class HDSSnapshotTransport {
   };
 
   private find(connection: DataStreamConnection, streamId?: number): SnapshotTransfer | undefined {
-    return [...this.transfers].find(transfer => transfer.connection === connection && (streamId === undefined || transfer.streamId === streamId));
+    return [...this.transfers].find(transfer => matchesCameraStream(transfer, connection, streamId));
   }
 
   private reject(connection: DataStreamConnection, id: number, reason: HDSProtocolSpecificErrorReason): void {
@@ -107,12 +134,14 @@ export class HDSSnapshotTransport {
       this.reject(connection, id, HDSProtocolSpecificErrorReason.NOT_ALLOWED);
       return;
     }
-    if (this.find(connection, message.streamId)) {
+    const ids = cameraStreamIds(connection);
+    if (ids.has(message.streamId)) {
       this.reject(connection, id, HDSProtocolSpecificErrorReason.BUSY);
       return;
     }
 
     const transfer: SnapshotTransfer = { connection, streamId: message.streamId, sent: false, onClose: () => this.finish(transfer) };
+    ids.add(transfer.streamId);
     this.transfers.add(transfer);
     connection.once("closed", transfer.onClose);
     this.armTimeout(transfer);
@@ -124,21 +153,24 @@ export class HDSSnapshotTransport {
       return;
     }
 
-    this.sendImage(transfer);
+    const sensor = cameraSensorId(message.metadata?.sensorUUID);
+    this.sendImage(transfer, (sensor && this.sensors?.get(sensor)) || this.snapshot);
   }
 
-  private captureSnapshot(): Promise<Buffer> {
-    if (!this.captureInFlight) {
-      this.captureInFlight = this.snapshot().finally(() => {
-        this.captureInFlight = undefined;
+  private captureSnapshot(handler: SecureVideoSnapshotHandler): Promise<Buffer> {
+    let capture = this.captures.get(handler);
+    if (!capture) {
+      capture = handler().finally(() => {
+        this.captures.delete(handler);
       });
+      this.captures.set(handler, capture);
     }
-    return this.captureInFlight;
+    return capture;
   }
 
-  private async sendImage(transfer: SnapshotTransfer): Promise<void> {
+  private async sendImage(transfer: SnapshotTransfer, handler: SecureVideoSnapshotHandler): Promise<void> {
     try {
-      const jpeg = await this.captureSnapshot();
+      const jpeg = await this.captureSnapshot(handler);
       if (!this.transfers.has(transfer)) {
         return;
       }
@@ -199,6 +231,7 @@ export class HDSSnapshotTransport {
     if (!this.transfers.delete(transfer)) {
       return;
     }
+    cameraStreamIds(transfer.connection).delete(transfer.streamId);
     clearTimeout(transfer.timer);
     transfer.connection.removeListener("closed", transfer.onClose);
     if (reason !== undefined) {

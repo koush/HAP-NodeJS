@@ -23,6 +23,7 @@ const KEY_TYPE_CMAF = 1n;
 const IV_LENGTH = 16;
 const TAG_LENGTH = 16;
 const NTP_EPOCH_OFFSET_SECONDS = 2_208_988_800;
+const NTP_SECOND = 1n << 32n;
 
 /**
  * Media description the controller advertises in the HLS multivariant playlist.
@@ -227,6 +228,43 @@ export function ntpToDate(ntp: bigint | undefined): Date {
   return new Date((seconds + fraction) * 1000);
 }
 
+/**
+ * The hub advances from the first producer time by whole milliseconds. Its activity and upload commands
+ * omit the sensor UUID, so give each sensor a distinct fraction of a millisecond in the HDS fragment.
+ * @group Camera Secure Video
+ */
+export function stampSensorTime(data: Buffer, index: number, count: number): Buffer {
+  if (count <= 1) {
+    return data;
+  }
+  let stamped: Buffer | undefined;
+  for (let offset = 0; offset + 8 <= data.length;) {
+    const size = data.readUInt32BE(offset);
+    if (size < 8 || offset + size > data.length) {
+      break;
+    }
+    // FFmpeg writes top-level prft boxes. Never search inside the encoded media or mutate a delegate's buffer.
+    if (size >= 28 && data.toString("latin1", offset + 4, offset + 8) === "prft") {
+      const time = data.readBigUInt64BE(offset + 16);
+      const ms = (time * 1000n + NTP_SECOND / 2n) / NTP_SECOND;
+      const slot = BigInt(index) * NTP_SECOND / (1000n * BigInt(count));
+      stamped ??= Buffer.from(data);
+      stamped.writeBigUInt64BE(BigInt.asUintN(64, ms * NTP_SECOND / 1000n + slot), offset + 16);
+    }
+    offset += size;
+  }
+  return stamped ?? data;
+}
+
+/**
+ * Round to the nearest sensor slot, wrapping a timestamp just below a whole millisecond back to sensor zero.
+ * @group Camera Secure Video
+ */
+export function sensorIndexForTime(start: bigint, count: number): number {
+  const fraction = BigInt.asUintN(32, start * 1000n);
+  return Number((fraction * BigInt(count) + NTP_SECOND / 2n) / NTP_SECOND) % count;
+}
+
 function trailingSlash(pathname: string): string {
   return pathname.endsWith("/") ? pathname : `${pathname}/`;
 }
@@ -272,6 +310,19 @@ export class CMAFIngest {
   private readonly sessions = new Map<bigint, UploadSession>();
 
   constructor(private readonly delegate: CMAFRecordingDelegate, private readonly context: CMAFIngestContext) {}
+
+  /** Only a new Start needs a timestamp. Retries and Stop belong to the original hub session. */
+  static routeUploadCommand(ingests: readonly (CMAFIngest | undefined)[], request: BufferUploadCommandRequest): bigint {
+    const existing = ingests.find(ingest => ingest?.sessions.has(request.sessionId));
+    if (existing) {
+      return existing.handleUploadCommand(request);
+    }
+    if (ingests.length > 1 && request.start === undefined) {
+      return 0n;
+    }
+    const index = request.start === undefined ? 0 : sensorIndexForTime(request.start, ingests.length);
+    return ingests[index]?.handleUploadCommand(request) ?? 0n;
+  }
 
   handleUploadCommand(request: BufferUploadCommandRequest): bigint {
     const existing = this.sessions.get(request.sessionId);
